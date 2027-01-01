@@ -68,6 +68,10 @@ out, err := vjson.Marshal(v, opts)
 - **`MarshalJSON` output is written verbatim.** No validation, re-indenting or escaping: it must be compact JSON, and Indent and `EscapeHTML` do not apply to it. See [ROADMAP](ROADMAP.md) for the custom codec extension point.
 - **Field names are case-sensitive.** Matching is by exact bytes, with no case-insensitive fallback.
 - **Tag options are parsed strictly.** Misspelled options (such as `omitEmpty`, `omit_zero`) are an error; a tag on an embedded field with options other than `embed` is also an error rather than being dropped and promoted.
+- **A repeated array member can bring back old elements.** `{"k":[{"A":1}],"k":[],"k":[{"B":2}]}` gives one element with both `A` and `B` set, because `[]` keeps the slice's storage. `encoding/json` gives `B` alone.
+- **A shorter array gives up the rest of the slice's capacity.** Decoding one element into a slice of three leaves `len` and `cap` at 1, where `encoding/json` keeps `cap` at 3. The old elements stay in the backing array.
+- **A pointer already inside an `any` is replaced, not filled.** Decoding an object into an `any` that holds a `*T` stores a new `map[string]any`, and the `T` is not touched. Pass the `*T` itself to fill it.
+- **`-0` decodes into unsigned integers as 0.** `encoding/json` reports an error.
 
 ### zero-copy
 
