@@ -229,6 +229,23 @@ func TestValid_NativeStdlibParity(t *testing.T) {
 	}
 }
 
+// Input after a closed root must be rejected without touching memory outside
+// the walker's frames: a regression here kills the process.
+func TestValid_AfterClosedRoot(t *testing.T) {
+	for n := 1; n <= 600; n++ {
+		for _, suffix := range []string{"", ",[1", `,{"a":1`, ",1"} {
+			for _, in := range []string{
+				"[1" + strings.Repeat("]", n) + suffix,
+				`{"a":1` + strings.Repeat("}", n) + suffix,
+			} {
+				if got, want := vjson.Valid([]byte(in)), json.Valid([]byte(in)); got != want {
+					t.Fatalf("n=%d suffix=%q: Valid = %v, want %v", n, suffix, got, want)
+				}
+			}
+		}
+	}
+}
+
 // TestValid_BackendsAgree runs the stdlib fallback (encoding/json.Valid,
 // used when the native entry is not linked or the input exceeds 4 GB) and
 // the active vjson.Valid over the full case corpus so the two backends

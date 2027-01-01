@@ -146,6 +146,8 @@ func fmtTokenCases() []string {
 		`01`, `-`, `1.`, `.5`, `1e`, `1e+`, `-01`, `1.2.3`, `[01]`, `{"a":-}`, `[1.e5]`,
 		`"\q"`, `"\u00"`, `"\uZZZZ"`, `"\u12"`, `"\"`, `["\x"]`, `{"\q":1}`, `{"a\u0":1}`,
 		"\"a\x01b\"", "[\"\x1f\"]", "{\"k\x00\":1}", "\"\t\"",
+		`nullx`, `truex`, `falsey`, `[nullV]`, `[truex]`, `[falsey]`, `[0,nullV]`, `[0,truex]`, `[0,falsey]`,
+		`{"a":nullV}`, `{"a":truex}`, `{"a":falsey}`, `null0`, `[true-]`, `[null"a"]`, `[nullnull]`, "null\x00",
 	}
 	// A raw control byte or a bad escape at every offset of strings that
 	// span word and scanner chunk boundaries.
@@ -158,6 +160,12 @@ func fmtTokenCases() []string {
 			esc := string(body[:at]) + `\q` + string(body[at:])
 			docs = append(docs, `{"k":"`+esc+`"}`, `{"`+esc+`":1}`)
 		}
+	}
+	// A bad key escape at every distance from the comma before it, so that a
+	// scanner chunk boundary falls between the two.
+	for n := range 140 {
+		ws := strings.Repeat(" ", n)
+		docs = append(docs, `{"":`+ws+`0,"\x":0}`, `{"":0,`+ws+`"\x":0}`, `{"":0`+ws+`,"\\\x":0}`)
 	}
 	return docs
 }
