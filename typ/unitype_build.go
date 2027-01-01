@@ -234,7 +234,8 @@ func detectInterfaceHooks(t reflect.Type) *InterfaceHooks {
 // IsDirectIface reports whether an interface holding a t stores the value
 // itself in its data word rather than a pointer to it. It mirrors the
 // compiler's rule: pointer-shaped kinds, and single-element arrays or
-// single-field structs of a pointer-shaped type.
+// single-field structs of a pointer-shaped type. Toolchains from go1.26 on also
+// accept a struct whose other fields have no size.
 func IsDirectIface(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.UnsafePointer:
@@ -242,10 +243,33 @@ func IsDirectIface(t reflect.Type) bool {
 	case reflect.Array:
 		return t.Len() == 1 && IsDirectIface(t.Elem())
 	case reflect.Struct:
-		return t.NumField() == 1 && IsDirectIface(t.Field(0).Type)
+		n := t.NumField()
+		if n == 1 {
+			return IsDirectIface(t.Field(0).Type)
+		}
+		// A sizeless last field is padded, which makes the struct too large.
+		if !directIfaceSkipsSizeless || t.Size() != unsafe.Sizeof(uintptr(0)) {
+			return false
+		}
+		for i := range n {
+			if f := t.Field(i).Type; f.Size() != 0 {
+				return IsDirectIface(f)
+			}
+		}
 	}
 	return false
 }
+
+// directIfaceSkipsSizeless is the rule of the toolchain that built the program,
+// read off an interface it boxed: a nil pointer stored directly leaves the data
+// word nil.
+var directIfaceSkipsSizeless = func() bool {
+	var v any = struct {
+		_ struct{}
+		P *byte
+	}{}
+	return (*gort.GoIface)(unsafe.Pointer(&v)).Data == nil
+}()
 
 // valueReceiverData returns the interface data word for a value-receiver
 // call on the t-typed value at ptr: the value's own word when t is stored

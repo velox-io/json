@@ -8,9 +8,8 @@ import (
 	"github.com/velox-io/json/typ"
 )
 
-// copierPool recycles Copier instances across DeepCopy/CopyInto calls so the
-// acyclicCache persists across calls (most types are seen repeatedly in real
-// workloads). A Copier is not concurrency-safe; the pool hands out
+// copierPool recycles Copier instances, with the storage of their maps, across
+// DeepCopy/CopyInto calls. A Copier is not concurrency-safe; the pool hands out
 // exclusive ownership for the duration of a call.
 var copierPool = sync.Pool{
 	New: func() any { return &Copier{} },
@@ -20,12 +19,17 @@ var copierPool = sync.Pool{
 // static type as v. Scalars are returned by value; containers are newly
 // allocated.
 //
-// Cyclic graphs are handled: a visiting map records source→destination
-// pointer pairs and breaks back edges. Most acyclic types skip the visiting
-// map entirely via a compile-time-style graph analysis cached on the Copier.
+// A cyclic value copies into the same cycle over the new allocations, and a
+// pointer that occurs twice becomes one new pointer. A slice or map that occurs
+// twice becomes two, unless it contains itself.
+//
+// Every struct field is copied, unexported ones and those tagged json:"-"
+// included. The package comment lists the few types that are shared or left
+// alone instead, such as *time.Location and sync.Mutex.
 //
 // DeepCopy returns an error if v's type contains an unsupported kind
-// (chan, func, unsafe.Pointer).
+// (chan, func, unsafe.Pointer) in a field that JSON sees, or if v nests more than 500000 levels deep,
+// where each pointer, slice, map, array and interface counts as one.
 func DeepCopy[T any](v T) (T, error) {
 	var dst T
 	c := copierPool.Get().(*Copier)
@@ -52,8 +56,8 @@ func CopyInto[T any](src T, dst *T) error {
 }
 
 // CopyWith is the dynamic-typed entry point. src and dst must point to
-// values of the same type t. Pass a non-nil Copier to reuse its acyclic
-// cache across calls; pass nil to use a pooled Copier.
+// values of the same type t. Pass a non-nil Copier to reuse its
+// storage across calls; pass nil to use a pooled Copier.
 func CopyWith(c *Copier, src, dst unsafe.Pointer, t reflect.Type) error {
 	pooled := false
 	if c == nil {

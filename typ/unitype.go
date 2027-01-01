@@ -2,6 +2,7 @@ package typ
 
 import (
 	"reflect"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -156,6 +157,18 @@ type StructTypeInfo struct {
 	// non-empty list, which is what keeps a refused shape from silently
 	// decoding into the wrong offsets.
 	Rejects []string
+
+	// CopyPlan caches what package vcopy derives from the Go fields, which
+	// include those that Fields leaves out. It is nil until the first copy.
+	CopyPlan atomic.Pointer[[]CopyStep]
+}
+
+// CopyStep copies one stretch of a struct. Package vcopy defines Op.
+type CopyStep struct {
+	Op     uint8
+	Offset uintptr
+	Size   uintptr
+	Type   *UniType // nil for a stretch of plain bytes
 }
 
 // StructField describes one exported JSON-visible struct field.

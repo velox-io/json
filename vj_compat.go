@@ -16,10 +16,12 @@ type Unmarshaler = json.Unmarshaler
 // shared with the marshal/unmarshal path. It is substantially faster than a
 // reflect-driven deep copy and avoids the JSON roundtrip entirely.
 //
-// v's type must be representable by the vjson type system (no chan, func, or
-// unsafe.Pointer). Scalars are returned by value; slices, maps, and pointers
+// Every struct field is copied, unexported ones and those tagged json:"-"
+// included; package vcopy lists the few types it shares or leaves alone. Fields
+// that JSON sees must not hold a chan, func or unsafe.Pointer. Scalars are returned by value; slices, maps, and pointers
 // are freshly allocated. Strings are copied to new backing storage. A cyclic
-// graph copies into the same cycle over the new allocations.
+// graph copies into the same cycle over the new allocations. A value nested
+// more than 500000 levels deep returns an error; see [vcopy.DeepCopy].
 func DeepCopy[T any](v T) (T, error) {
 	return vcopy.DeepCopy(v)
 }

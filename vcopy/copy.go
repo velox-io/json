@@ -12,12 +12,32 @@
 // per value is one branch plus one typed memmove (for scalars) or one
 // allocation (for containers).
 //
-// Cyclic graphs are handled via a per-call visiting map; types provably
-// acyclic at compile-time (determined by a one-time graph walk cached on
-// the Copier) skip the visiting map entirely.
+// Pointers keep their identity within one call: every occurrence of a pointer
+// becomes the same new pointer, inside interfaces too, so shared pointees stay
+// shared and pointer cycles stay cycles. A slice or map that contains itself
+// becomes one that contains itself; otherwise each occurrence of a slice or map
+// is copied on its own, so two references to one map become two maps. Memory
+// reached in two ways, such as a pointer into a slice also being copied, is
+// copied once for each. Map keys are not copied.
+//
+// Every struct field is copied, whether or not JSON sees it: unexported fields,
+// fields tagged json:"-", and fields another one shadows. Some things are not
+// copied in depth, because a second one would not work like the first:
+//   - A *time.Location, a unique.Handle and a reflect.Type are shared, since
+//     they are compared by address. time.Time and netip.Addr rely on it.
+//   - A sync.Mutex, RWMutex, Once or WaitGroup is left alone, so it is unlocked
+//     and unused in new memory, and CopyInto keeps the one in its destination.
+//   - A func or chan at or below a field that JSON does not see is shared.
+//     Elsewhere it is an error, as is an unsafe.Pointer; a hidden one may be
+//     nil. A used sync.Map, sync.Pool or atomic.Pointer therefore is an error.
+//
+// A type that must not be copied by assignment, such as a strings.Builder in
+// use, does not work after DeepCopy either.
 package vcopy
 
 import (
+	"fmt"
+	"reflect"
 	"unsafe"
 
 	"github.com/velox-io/json/gort"
@@ -31,29 +51,42 @@ type UnsupportedTypeError = jerr.UnsupportedTypeError
 // A Copier drives deep-copy traversal. Obtain one via NewCopier or use the
 // package-level DeepCopy helper.
 //
-// A Copier carries two pieces of state:
-//   - acyclicCache: a long-lived, per-Copier cache of which *UniType nodes
-//     are provably acyclic. Populated lazily on first encounter of each
-//     pointer-bearing type. Skipping the visiting map for acyclic types is
-//     the fast path; most business types qualify.
-//   - visit: a per-DeepCopy-call map from source pointer to its already-
-//     allocated destination. Used only for types that are NOT provably
-//     acyclic, to break cycles.
+// A Copier carries the state of one call:
+//   - visit: from source pointer to its already allocated destination, which
+//     keeps shared pointers shared and breaks cycles.
+//   - open: the slices and maps being copied, outermost first, so that one
+//     that contains itself resolves to its copy. Those nested deeper than
+//     maxOpenScan are in visit instead, while they are being copied.
 //
 // A Copier is not safe for concurrent use.
 type Copier struct {
-	acyclicCache map[*typ.UniType]acyclicState
-	visit        map[unsafe.Pointer]unsafe.Pointer
+	visit map[srcRef]unsafe.Pointer
+	open  []openContainer
+	depth int // copyNested calls on the Go call stack
+	// hidden counts the enclosing fields that JSON does not see.
+	hidden int
 }
 
-// acyclicState is the result of a compile-time-style analysis of a type's
-// reference graph.
-type acyclicState uint8
+// srcRef identifies a source pointee, slice or map. The type is part of it: a
+// struct and its first field share an address. n is the length of a slice.
+type srcRef struct {
+	rtype unsafe.Pointer
+	ptr   unsafe.Pointer
+	n     int
+}
+
+type openContainer struct {
+	src srcRef
+	dst unsafe.Pointer
+}
 
 const (
-	acyclicUnknown acyclicState = iota
-	acyclicTrue                 // proven: this type cannot participate in a cycle
-	acyclicFalse                // may participate in a cycle; needs visiting map
+	// maxOpenScan is the number of open slices and maps searched one by one,
+	// which costs less than a map for the depth of ordinary values.
+	maxOpenScan = 16
+	// maxDepth bounds the recursion, which would otherwise overflow the
+	// goroutine stack and end the process. DeepCopy documents it.
+	maxDepth = 500000
 )
 
 // NewCopier returns a Copier. Options are reserved for future use.
@@ -71,11 +104,50 @@ type Option func(*Copier)
 
 // beginCall resets per-call state. Called by the public entry points.
 func (c *Copier) beginCall() {
-	if c.visit != nil {
-		for k := range c.visit {
-			delete(c.visit, k)
+	clear(c.visit)
+	c.open = c.open[:0]
+	c.depth = 0
+	c.hidden = 0
+}
+
+// openCopy returns the copy of src if src is a slice or map being copied.
+func (c *Copier) openCopy(src srcRef) (unsafe.Pointer, bool) {
+	for i := range c.open {
+		if c.open[i].src == src {
+			return c.open[i].dst, true
 		}
 	}
+	if len(c.open) < maxOpenScan {
+		return nil, false
+	}
+	dst, ok := c.visit[src]
+	return dst, ok
+}
+
+// pushOpen records dst as the copy of src until the matching popOpen, and
+// reports whether it went to c.open.
+func (c *Copier) pushOpen(src srcRef, dst unsafe.Pointer) bool {
+	if len(c.open) < maxOpenScan {
+		c.open = append(c.open, openContainer{src, dst})
+		return true
+	}
+	c.markVisited(src, dst)
+	return false
+}
+
+func (c *Copier) popOpen(src srcRef, scanned bool) {
+	if scanned {
+		c.open = c.open[:len(c.open)-1]
+	} else {
+		delete(c.visit, src)
+	}
+}
+
+func (c *Copier) markVisited(src srcRef, dst unsafe.Pointer) {
+	if c.visit == nil {
+		c.visit = make(map[srcRef]unsafe.Pointer)
+	}
+	c.visit[src] = dst
 }
 
 // copyValue dispatches on UniType.Kind: every kind either emits a typed
@@ -124,7 +196,7 @@ func (c *Copier) copyValue(ut *typ.UniType, src, dst unsafe.Pointer) error {
 		// json.RawMessage is a []byte; deep copy clones the bytes.
 		srcSlice := *(*[]byte)(src)
 		var dstSlice []byte
-		if len(srcSlice) > 0 {
+		if srcSlice != nil {
 			dstSlice = make([]byte, len(srcSlice))
 			copy(dstSlice, srcSlice)
 		}
@@ -154,60 +226,68 @@ func (c *Copier) copyValue(ut *typ.UniType, src, dst unsafe.Pointer) error {
 		return c.copyInterface(ut, src, dst)
 
 	default:
+		// uintptr and complex have no kind of their own.
+		if !typ.TypeContainsPointer(ut.Type) {
+			gort.TypedMemmove(ut.Ptr, dst, src)
+			return nil
+		}
+		if c.hidden > 0 {
+			switch ut.Type.Kind() {
+			case reflect.Func, reflect.Chan:
+				gort.TypedMemmove(ut.Ptr, dst, src)
+				return nil
+			case reflect.UnsafePointer:
+				if *(*unsafe.Pointer)(src) == nil {
+					*(*unsafe.Pointer)(dst) = nil
+					return nil
+				}
+			}
+		}
 		return &UnsupportedTypeError{Type: ut.Type}
 	}
 }
 
-func (c *Copier) copyStruct(ut *typ.UniType, src, dst unsafe.Pointer) error {
-	si := ut.Ext.(*typ.StructTypeInfo)
-	// Copying walks the same promoted offsets encode and decode do, so a shape
-	// the typ layer refused would read and write unrelated memory here too.
-	if len(si.Rejects) > 0 {
-		return &jerr.UnsupportedShapeError{Type: ut.Type, Msg: si.Rejects[0]}
+// copyNested copies a value held by the one being copied. Every recursion goes
+// through it, a struct field through the holder of its struct.
+func (c *Copier) copyNested(ut *typ.UniType, src, dst unsafe.Pointer) error {
+	c.depth++
+	if c.depth > maxDepth {
+		return fmt.Errorf("vcopy: nesting depth exceeds limit (%d)", maxDepth)
 	}
-	for i := range si.Fields {
-		f := &si.Fields[i]
-		fsrc, fdst := src, dst
-		if len(f.PtrPath) > 0 {
-			// Promoted across an embedded pointer, so the pointer word itself is
-			// not in the field list and nothing else copies it. Walk both sides
-			// together, allocating on dst so the copy stays deep. A nil source hop
-			// leaves dst nil and skips the field: there is no value to copy, and
-			// allocating one would invent it.
-			var ok bool
-			if fsrc, fdst, ok = resolveCopyHops(f.PtrPath, src, dst); !ok {
-				continue
+	err := c.copyValue(ut, src, dst)
+	c.depth--
+	return err
+}
+
+func (c *Copier) copyStruct(ut *typ.UniType, src, dst unsafe.Pointer) error {
+	for _, st := range structPlan(ut) {
+		fsrc, fdst := unsafe.Add(src, st.Offset), unsafe.Add(dst, st.Offset)
+		switch st.Op {
+		case opBytes:
+			copy(unsafe.Slice((*byte)(fdst), st.Size), unsafe.Slice((*byte)(fsrc), st.Size))
+		case opShare:
+			gort.TypedMemmove(st.Type.Ptr, fdst, fsrc)
+		case opZero:
+			for _, b := range unsafe.Slice((*byte)(fsrc), st.Size) {
+				if b != 0 {
+					return &UnsupportedTypeError{Type: st.Type.Type}
+				}
 			}
-		}
-		fsrc = unsafe.Add(fsrc, f.Offset)
-		fdst = unsafe.Add(fdst, f.Offset)
-		if err := c.copyValue(f.FieldType, fsrc, fdst); err != nil {
-			return err
+			gort.TypedMemmove(st.Type.Ptr, fdst, fsrc)
+		case opHidden:
+			c.hidden++
+			err := c.copyValue(st.Type, fsrc, fdst)
+			c.hidden--
+			if err != nil {
+				return err
+			}
+		default:
+			if err := c.copyValue(st.Type, fsrc, fdst); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
-}
-
-// resolveCopyHops walks a promoted field's embedded-pointer hops on both source
-// and destination, allocating destination pointees so the copy stays deep. It
-// reports false when a source hop is nil, leaving the destination pointer nil.
-//
-// An existing destination pointee is reused, so several fields promoted through
-// one pointer share a single allocation instead of each replacing the last.
-func resolveCopyHops(path []typ.PtrHop, src, dst unsafe.Pointer) (unsafe.Pointer, unsafe.Pointer, bool) {
-	for i := range path {
-		off := path[i].SlotOffset
-		srcNext := *(*unsafe.Pointer)(unsafe.Add(src, off))
-		if srcNext == nil {
-			return nil, nil, false
-		}
-		dstSlot := (*unsafe.Pointer)(unsafe.Add(dst, off))
-		if *dstSlot == nil {
-			*dstSlot = gort.UnsafeNew(path[i].PointeeType.Ptr)
-		}
-		src, dst = srcNext, *dstSlot
-	}
-	return src, dst, true
 }
 
 func (c *Copier) copySlice(ut *typ.UniType, src, dst unsafe.Pointer) error {
@@ -226,6 +306,14 @@ func (c *Copier) copySlice(ut *typ.UniType, src, dst unsafe.Pointer) error {
 	elemUT := si.ElemType
 	elemSize := elemUT.Size
 
+	ref := srcRef{ut.Ptr, srcHdr.Data, srcHdr.Len}
+	if si.ElemHasPtr {
+		if existing, ok := c.openCopy(ref); ok {
+			*(*gort.SliceHeader)(dst) = gort.SliceHeader{Data: existing, Len: srcHdr.Len, Cap: srcHdr.Len}
+			return nil
+		}
+	}
+
 	// Allocate destination backing array with the correct element type so
 	// the GC can scan pointer-bearing elements.
 	dstData := gort.UnsafeNewArray(elemUT.Ptr, srcHdr.Len)
@@ -238,21 +326,24 @@ func (c *Copier) copySlice(ut *typ.UniType, src, dst unsafe.Pointer) error {
 	// that is a shallow memmove; we must recurse for any element containing
 	// pointers, strings, slices, maps, etc.
 	//
-	// Fast path: if the element type contains no GC pointers (pure scalar
-	// like int/float/bool), a single typedmemmove over the whole run is
-	// correct and much faster than recursing per element.
-	if !si.ElemHasPtr {
-		gort.TypedMemmove(elemUT.Ptr, dstData, srcHdr.Data)
+	// Fast path: if the element type is plain bytes, a single copy over the
+	// whole run is correct and much faster than recursing per element.
+	if !si.ElemHasPtr && !holdsLock(elemUT.Type) {
+		// Not TypedSliceCopy: the runtime's function assumes that elements
+		// hold pointers, and throws on an unaligned size during a mark phase.
+		gort.Memmove(dstData, srcHdr.Data, uintptr(srcHdr.Len)*elemSize)
 		return nil
 	}
 
+	scanned := c.pushOpen(ref, dstData)
 	for i := 0; i < srcHdr.Len; i++ {
 		esrc := unsafe.Add(srcHdr.Data, uintptr(i)*elemSize)
 		edst := unsafe.Add(dstData, uintptr(i)*elemSize)
-		if err := c.copyValue(elemUT, esrc, edst); err != nil {
+		if err := c.copyNested(elemUT, esrc, edst); err != nil {
 			return err
 		}
 	}
+	c.popOpen(ref, scanned)
 	return nil
 }
 
@@ -263,7 +354,7 @@ func (c *Copier) copyArray(ut *typ.UniType, src, dst unsafe.Pointer) error {
 
 	// Arrays are inline storage; no allocation. Same scalar fast path as
 	// slices.
-	if !ai.ElemHasPtr {
+	if !ai.ElemHasPtr && !holdsLock(elemUT.Type) {
 		gort.TypedMemmove(ut.Ptr, dst, src)
 		return nil
 	}
@@ -271,7 +362,7 @@ func (c *Copier) copyArray(ut *typ.UniType, src, dst unsafe.Pointer) error {
 	for i := 0; i < ai.ArrayLen; i++ {
 		esrc := unsafe.Add(src, uintptr(i)*elemSize)
 		edst := unsafe.Add(dst, uintptr(i)*elemSize)
-		if err := c.copyValue(elemUT, esrc, edst); err != nil {
+		if err := c.copyNested(elemUT, esrc, edst); err != nil {
 			return err
 		}
 	}
@@ -287,27 +378,21 @@ func (c *Copier) copyPointer(ut *typ.UniType, src, dst unsafe.Pointer) error {
 		return nil
 	}
 
-	// Cycle handling. Only pointer dereferences can form cycles in Go's
-	// reference graph (slices/arrays hold values inline; map values are
-	// slots, not references). If the element type is provably acyclic we
-	// skip the visiting map entirely, the common case.
-	if !c.isAcyclic(pi.ElemType) {
-		if existing, ok := c.visit[srcElem]; ok {
-			*(*unsafe.Pointer)(dst) = existing
-			return nil
-		}
-		dstElem := gort.UnsafeNew(pi.ElemType.Ptr)
-		*(*unsafe.Pointer)(dst) = dstElem
-		if c.visit == nil {
-			c.visit = make(map[unsafe.Pointer]unsafe.Pointer)
-		}
-		c.visit[srcElem] = dstElem
-		return c.copyValue(pi.ElemType, srcElem, dstElem)
+	if pi.ElemType.Ptr == locationRType || pi.ElemType.Ptr == rtypeRType {
+		gort.TypedMemmove(ut.Ptr, dst, src)
+		return nil
 	}
 
+	// The visiting map keeps shared pointers shared and closes pointer cycles.
+	ref := srcRef{rtype: pi.ElemType.Ptr, ptr: srcElem}
+	if existing, ok := c.visit[ref]; ok {
+		*(*unsafe.Pointer)(dst) = existing
+		return nil
+	}
 	dstElem := gort.UnsafeNew(pi.ElemType.Ptr)
 	*(*unsafe.Pointer)(dst) = dstElem
-	return c.copyValue(pi.ElemType, srcElem, dstElem)
+	c.markVisited(ref, dstElem)
+	return c.copyNested(pi.ElemType, srcElem, dstElem)
 }
 
 func (c *Copier) copyMap(ut *typ.UniType, src, dst unsafe.Pointer) error {
@@ -318,11 +403,18 @@ func (c *Copier) copyMap(ut *typ.UniType, src, dst unsafe.Pointer) error {
 		return nil
 	}
 
+	ref := srcRef{rtype: ut.Ptr, ptr: srcMap}
+	if existing, ok := c.openCopy(ref); ok {
+		*(*unsafe.Pointer)(dst) = existing
+		return nil
+	}
+
 	// Allocate an empty destination map of the same type. MapLen gives the
 	// prealloc hint to avoid rehashing during copy.
 	hint := gort.MapLen(srcMap)
 	dstMap := gort.MakeMap(ut.Ptr, hint, nil)
 	*(*unsafe.Pointer)(dst) = dstMap
+	scanned := c.pushOpen(ref, dstMap)
 
 	keyUT := mi.KeyType
 	valUT := mi.ValType
@@ -343,13 +435,14 @@ func (c *Copier) copyMap(ut *typ.UniType, src, dst unsafe.Pointer) error {
 		// MapAssign returns a slot to write the value into; we copy the
 		// key into the slot's key side, then deep-copy the value.
 		dstElemSlot := gort.MapAssign(ut.Ptr, dstMap, keyPtr)
-		if err := c.copyValue(valUT, elemPtr, dstElemSlot); err != nil {
+		if err := c.copyNested(valUT, elemPtr, dstElemSlot); err != nil {
 			return err
 		}
 		_ = keySize
 		_ = valSize
 		gort.MapsIterNext(&it)
 	}
+	c.popOpen(ref, scanned)
 	return nil
 }
 
@@ -359,17 +452,14 @@ func (c *Copier) copyMap(ut *typ.UniType, src, dst unsafe.Pointer) error {
 // rewrapped into a reflect.Type via gort.TypeFromRType so it can key into
 // typ.UniTypeOf's cache. No reflect.Value boxing occurs on the hot path.
 //
-// Cycle safety: a pointer boxed in an interface participates in the same
-// visiting map as a typed pointer field. The destination storage is
-// registered in c.visit before recursion so a back edge resolves to the
-// in-progress copy.
+// Cycle safety: a pointer, slice or map boxed in an interface goes through the
+// same bookkeeping as one in a typed field. The box itself needs none, since an
+// interface payload is immutable and cannot lead back to itself directly.
 func (c *Copier) copyInterface(ut *typ.UniType, src, dst unsafe.Pointer) error {
 	hdr := (*[2]unsafe.Pointer)(src)
-	data := hdr[1]
-	if data == nil {
-		// Nil interface (both eface and iface have data == nil when nil).
-		// Write a zeroed {nil, nil}, never {tab, nil}, which would be a
-		// typed-nil pitfall.
+	if hdr[0] == nil {
+		// Nil interface. A nil data word alone is a typed nil, which keeps
+		// its type.
 		*(*[2]unsafe.Pointer)(dst) = [2]unsafe.Pointer{}
 		return nil
 	}
@@ -385,56 +475,26 @@ func (c *Copier) copyInterface(ut *typ.UniType, src, dst unsafe.Pointer) error {
 	concreteType := gort.TypeFromRType(rtype)
 	concreteUT := typ.UniTypeOf(concreteType)
 
-	// Determine the source pointer to the concrete value. For most kinds
-	// the iface data word already points at the value. For pointer-shaped
-	// kinds (Pointer/Map/Chan/Func) the data word IS the value (a pointer-
-	// width descriptor), so the pointer-to-value is the address of the
-	// data slot itself.
-	var srcVal unsafe.Pointer
-	switch concreteUT.Kind {
-	case typ.KindPointer, typ.KindMap:
+	// The data word points at the concrete value, except for a type Go stores
+	// in the word itself: a pointer, a map, or a struct or array of just one.
+	direct := typ.IsDirectIface(concreteType)
+	srcVal := hdr[1]
+	if direct {
 		srcVal = unsafe.Pointer(&hdr[1])
-	default:
-		// Chan/Func are not in typ's kind enum (they fall through to the
-		// default error path), so we don't need to special-case them here.
-		srcVal = data
 	}
 
 	// Allocate destination storage for the concrete value. UnsafeNew gives
 	// us zeroed, GC-aware memory of the right type.
 	dstVal := gort.UnsafeNew(rtype)
 
-	// If the concrete type may cycle, register dstVal under srcVal before
-	// recursing so a back edge resolves here. For pointer-typed dynamics,
-	// the back edge points to dstVal (the storage for the *T), matching
-	// how copyPointer registers the destination pointer.
-	if !c.isAcyclic(concreteUT) && concreteUT.Kind == typ.KindPointer {
-		if existing, ok := c.visit[srcVal]; ok {
-			// Existing copy of this pointer-in-interface: reuse it.
-			*(*[2]unsafe.Pointer)(dst) = [2]unsafe.Pointer{hdr[0], existing}
-			return nil
-		}
-		if c.visit == nil {
-			c.visit = make(map[unsafe.Pointer]unsafe.Pointer)
-		}
-		c.visit[srcVal] = dstVal
-	}
-
-	if err := c.copyValue(concreteUT, srcVal, dstVal); err != nil {
+	if err := c.copyNested(concreteUT, srcVal, dstVal); err != nil {
 		return err
 	}
 
-	// Box the destination storage back into the interface, preserving the
-	// original tab/type word. For Pointer/Map the data word IS the value,
-	// so we read it out of dstVal (which now holds a fresh *T / map
-	// header). For other kinds dstVal is the storage and data should be
-	// dstVal itself.
-	var boxedData unsafe.Pointer
-	switch concreteUT.Kind {
-	case typ.KindPointer, typ.KindMap:
+	// Box the copy in the same form, keeping the original type or itab word.
+	boxedData := dstVal
+	if direct {
 		boxedData = *(*unsafe.Pointer)(dstVal)
-	default:
-		boxedData = dstVal
 	}
 	*(*[2]unsafe.Pointer)(dst) = [2]unsafe.Pointer{hdr[0], boxedData}
 	return nil
