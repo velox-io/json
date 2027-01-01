@@ -51,8 +51,12 @@ GEN_NATIVE_PRELINK_FLAG ?= $(if $(NO_PRELINK),--no-prelink,)
 # because it only switches an internal -O3/-O0 variable.)
 export NO_OPT
 
-ifeq ($(TARGET_OS),windows)
-STACK_BUDGET ?= 800
+# Bytes a native chain may use when its Go caller reserved nothing: Go's nosplit
+# budget (abi.StackNosplitBase, 800) minus what the trampoline takes before it
+# enters C. The arm64 trampolines take 32 bytes to keep C away from saved frame
+# pointers; the amd64 ones enter C on the caller's SP.
+ifeq ($(TARGET_ARCH),arm64)
+STACK_BUDGET ?= 768
 else
 STACK_BUDGET ?= 800
 endif
