@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/velox-io/json/gort"
@@ -60,7 +61,7 @@ type encodeState struct {
 	indentString string
 	indentPrefix string
 	indentDepth  int
-	indentTpl    *[1 + 255 + maxIndentDepth*8]byte // points into global cache; read-only
+	indentTpl    []byte // may be shared through indentTplCache; read-only
 	// useNativeVM is true when the native VM can run this encode. It is false
 	// if encvm is unavailable, or if indent mode uses a pattern the VM cannot
 	// synthesize (isSimpleIndent); in those cases exec falls back to interp.
@@ -94,6 +95,12 @@ type encodeState struct {
 	// the cross-invocation nesting budget: a child cannot push past
 	// VJ_MAX_STACK_DEPTH levels.
 	execDepth int
+
+	// nest counts the values open on the Go call stack. open holds those past
+	// cycleCheckDepth, and openPath the same in order; see enter.
+	nest     int
+	open     map[openValue]struct{}
+	openPath []openValue
 
 	// childNative, when set by the stream driver around an element encode,
 	// makes nested es.exec runs prefer the native VM for their child
@@ -141,7 +148,14 @@ var encodeStatePool = sync.Pool{
 
 // indentTplCache caches pre-built indent templates keyed by "prefix\x00indent".
 // Entries are immutable after insertion, safe for concurrent read without copying.
-var indentTplCache sync.Map
+// indentTplCount bounds them: a prefix can be caller data of unlimited variety.
+var (
+	indentTplCache sync.Map
+	indentTplCount atomic.Int32
+)
+
+// maxIndentTpls caps indentTplCache. Programs use a few fixed patterns.
+const maxIndentTpls = 64
 
 func init() {
 	es := acquireEncodeState()
@@ -165,8 +179,12 @@ func acquireEncodeState() *encodeState {
 }
 
 func releaseEncodeState(es *encodeState) {
-	// Just returns the object: dirty-state reset lives in acquire, and all
-	// stream-only teardown (mode, write, capBack) in encodePtr.
+	// Dirty-state reset lives in acquire, and all stream-only teardown (mode,
+	// write, capBack) in encodePtr. Only the nesting is dropped here: a failed
+	// encode leaves levels open, and the pool must not retain their values.
+	if es.nest != 0 || es.open != nil {
+		es.nest, es.open, es.openPath = 0, nil, nil
+	}
 	es.inUse.release()
 	encodeStatePool.Put(es)
 }
@@ -227,15 +245,19 @@ func (es *encodeState) grow() {
 	es.buf = newBuf
 }
 
-// exec runs one Blueprint against base. The outermost run owns vmCtx; a run
-// nested inside another (a Go fallback handler, an interpreter fallback op, or
-// a stream driver) executes in a child invocation so the parent's stack,
-// program counter, and base stay intact. Nested runs use the interpreter,
-// matching the pre-invocation routing, except when the stream driver requests
-// the native plan via execStreamElement. Every run is depth-balanced: it exits
-// with es.indentDepth at its entry value, nested runs through popInvocation
-// and the outermost run through its exit defer.
-func (es *encodeState) exec(bp *Blueprint, base unsafe.Pointer) error {
+// exec runs the Blueprint of ti against base. A nested run is one level of
+// nesting; the outermost is not counted, as there is only one at a time. The
+// outermost run owns vmCtx; a run nested inside another (a Go fallback handler,
+// an interpreter fallback op, or a stream driver) executes in a child
+// invocation so the parent's stack, program counter, and base stay intact.
+// Nested runs use the interpreter, matching the pre-invocation routing, except
+// when the stream driver requests the native plan via execStreamElement. A run
+// too deep for the indent template uses it as well; see runsNative. Every run
+// is depth-balanced: it exits with es.indentDepth at its entry value, nested
+// runs through popInvocation and the outermost run through its exit defer.
+func (es *encodeState) exec(ti *EncTypeInfo, base unsafe.Pointer) error {
+	bp := ti.getBlueprint()
+	native := es.runsNative(bp)
 	if es.execDepth == 0 {
 		es.execDepth++
 		// The outermost run exits at its entry indent depth, mirroring
@@ -247,7 +269,7 @@ func (es *encodeState) exec(bp *Blueprint, base unsafe.Pointer) error {
 			es.execDepth--
 			es.indentDepth = savedDepth
 		}()
-		if es.useNativeVM {
+		if native {
 			return es.execVM(&es.vmCtx, bp, base)
 		}
 		return es.interp(&es.vmCtx, bp, base)
@@ -256,12 +278,19 @@ func (es *encodeState) exec(bp *Blueprint, base unsafe.Pointer) error {
 	if es.execDepth >= VJ_MAX_STACK_DEPTH {
 		return fmt.Errorf("venc: nesting depth exceeds limit (%d)", VJ_MAX_STACK_DEPTH)
 	}
+	if err := es.enter(openValue{rtype: ti.Ptr, ptr: base}); err != nil {
+		return err
+	}
 	inv := es.pushInvocation()
 	defer es.popInvocation()
-	if es.useNativeVM && es.childNative {
-		return es.execVM(&inv.ctx, bp, base)
+	var err error
+	if native {
+		err = es.execVM(&inv.ctx, bp, base)
+	} else {
+		err = es.interp(&inv.ctx, bp, base)
 	}
-	return es.interp(&inv.ctx, bp, base)
+	es.leave()
+	return err
 }
 
 // execStreamElement encodes one stream element. It is the explicit child
@@ -280,7 +309,7 @@ func (es *encodeState) execStreamElement(ti *EncTypeInfo, ptr unsafe.Pointer, in
 	}()
 	es.childElemNL = interpElem
 	if interpElem {
-		return es.exec(ti.getBlueprint(), ptr)
+		return es.exec(ti, ptr)
 	}
 	return ti.Encode(es, ptr)
 }
@@ -330,27 +359,34 @@ func (es *encodeState) encodeTop(ti *EncTypeInfo, ptr unsafe.Pointer) error {
 // allocation: execVM runs per nested invocation, so a stream of N elements
 // calls this N times per encode.
 // L1: the retained pattern strings (survive pool recycle).
-// L2: global sync.Map for all known patterns.
+// L2: global sync.Map for the first maxIndentTpls patterns. Any other pattern
+// gets a template only this state holds.
 func (es *encodeState) buildIndentTpl(prefix, indent string) {
 	if es.indentTpl != nil && es.tplPrefix == prefix && es.tplIndent == indent {
 		return
 	}
 	key := prefix + "\x00" + indent
 	if v, ok := indentTplCache.Load(key); ok {
-		es.indentTpl = v.(*[1 + 255 + maxIndentDepth*8]byte)
+		es.indentTpl = v.([]byte)
 		es.tplPrefix = prefix
 		es.tplIndent = indent
 		return
 	}
-	tpl := new([1 + 255 + maxIndentDepth*8]byte)
+	tpl := make([]byte, 1+len(prefix)+indentTplLevels*len(indent))
 	tpl[0] = '\n'
-	off := 1
-	off += copy(tpl[off:], prefix)
-	for range maxIndentDepth {
-		off += copy(tpl[off:], indent)
+	copy(tpl[1:], prefix)
+	levels := tpl[1+len(prefix):]
+	for n := copy(levels, indent); n < len(levels); n *= 2 {
+		copy(levels[n:], levels[:n])
 	}
-	actual, _ := indentTplCache.LoadOrStore(key, tpl)
-	es.indentTpl = actual.(*[1 + 255 + maxIndentDepth*8]byte)
+	// Reserve a place before storing, so concurrent misses cannot overshoot.
+	if indentTplCount.Add(1) > maxIndentTpls {
+		indentTplCount.Add(-1)
+	} else if actual, loaded := indentTplCache.LoadOrStore(key, tpl); loaded {
+		indentTplCount.Add(-1)
+		tpl = actual.([]byte)
+	}
+	es.indentTpl = tpl
 	es.tplPrefix = prefix
 	es.tplIndent = indent
 }

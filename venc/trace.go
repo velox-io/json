@@ -40,6 +40,7 @@ var fbReasonLabels = [...]string{
 	fbReasonViaPtr:        "via_ptr",
 	fbReasonStream:        "stream",
 	fbReasonOmitZero:      "omit_zero",
+	fbReasonRecursive:     "recursive",
 }
 
 func expandFallbackReasons(data []byte) []byte {

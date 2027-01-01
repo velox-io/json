@@ -537,6 +537,7 @@ enum VjYieldReason {
   VJ_YIELD_IFACE_MISS  = 2, /* interface cache miss */
   VJ_YIELD_MAP_HANDOFF = 3, /* map encoding handoff to Go */
   VJ_YIELD_OMIT_ZERO   = 4, /* omitzero check via Go closure */
+  VJ_YIELD_VALUE_DEEP  = 5, /* tape walk stopped at a container below its kindstack */
 };
 
 /* ================================================================

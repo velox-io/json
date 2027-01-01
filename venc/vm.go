@@ -109,6 +109,7 @@ const (
 	yieldIfaceMiss  uint32 = 2
 	yieldMapHandoff uint32 = 3
 	yieldOmitZero   uint32 = 4
+	yieldValueDeep  uint32 = 5
 )
 
 // omitzero nil-only ZeroCheckTags, mirror of native types.h (28..30). The
@@ -128,13 +129,14 @@ const (
 	fbReasonMarshaler                  // implements json.Marshaler
 	fbReasonTextMarshaler              // implements encoding.TextMarshaler
 	fbReasonQuoted                     // field has `,string` struct tag
-	fbReasonOverflow                   // field offset or key exceeds native encoding limits
+	fbReasonOverflow                   // field offset, key, length or element size exceeds native encoding limits
 	fbReasonViaPtr                     // promoted across an embedded pointer; needs a hop walk
 	fbReasonValue                      // value.Value deeper than the walk's native bounds
 	fbReasonSpread                     // reserve-unknown spread beyond native bounds or via pointer hops
 	fbReasonUnfold                     // inline variant unfold via pointer hops or over the offset limit
 	fbReasonStream                     // stream.Stream[T] producer activation (lazy member prefix)
 	fbReasonOmitZero                   // omitzero check whose IsZero closure runs in Go
+	fbReasonRecursive                  // type nested in itself without a struct; see nestsWithoutStruct
 )
 
 // VjOpHdr.flags bits, mirroring native VJ_OP_FLAG_*.
@@ -206,6 +208,8 @@ type Blueprint struct {
 	Ops         []byte
 	Fallbacks   map[int]*fbInfo
 	Annotations map[int]string
+	IndentGain  int // see planIndent
+	IndentRise  int
 }
 
 // fbInfo records the Go fallback attached to one OP_FALLBACK pc.
@@ -271,14 +275,22 @@ func (f *VjStackFrame) iterCount() int64 {
 	return *(*int64)(unsafe.Pointer(&f.Payload[8]))
 }
 
+// walkValue and walkCursor are the value.Value of a tape-walk frame and the
+// tape index the walk stands at.
+func (f *VjStackFrame) walkValue() unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&f.Payload[0]))
+}
+
+func (f *VjStackFrame) walkCursor() *int32 {
+	return (*int32)(unsafe.Pointer(&f.Payload[8]))
+}
+
 func (f *VjStackFrame) iterIdx() int64 {
 	return int64(*(*int32)(unsafe.Pointer(&f.Payload[16])))
 }
 
 // Must match native VJ_MAX_STACK_DEPTH.
 const VJ_MAX_STACK_DEPTH = 64 //nolint:revive
-
-const maxIndentDepth = VJ_MAX_STACK_DEPTH
 
 // vjWindowSlack is the tail of es.buf withheld from the VM window. Native
 // reservations are checked against BufEnd, while a 16-byte vector tail store

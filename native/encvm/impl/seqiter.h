@@ -214,6 +214,8 @@ NOINLINE static VjSeqResult vj_seq_iterate_string(uint8_t *buf, const uint8_t *b
           buf += 4;                                                                                               \
           VM_NEXT_LONG();                                                                                         \
         }                                                                                                         \
+        /* Go writes a slice the int32 iteration index cannot count. */                                            \
+        if (UNLIKELY(sl->len > INT32_MAX)) goto vj_op_yield;                                                       \
         seq_data  = sl->data;                                                                                     \
         seq_count = sl->len;                                                                                      \
       } else {                                                                                                    \

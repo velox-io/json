@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -52,6 +53,21 @@ func fieldFBInfo(fi *EncFieldInfo, fc fieldContext, reason int32) *fbInfo {
 		PtrPath:    fi.PtrPath,
 		ValueFn:    fi.ValueFn,
 	}
+}
+
+// nestedFieldFBInfo is the fallback of a field whose struct lies baseOff bytes
+// into the base the plan runs on: a nested struct is inlined, and the fallback
+// receives the outer base. The field's place in its struct starts with the
+// first hop of its pointer path, or with its offset when it has no path; only
+// that start moves, as the later offsets are relative to a pointee.
+func nestedFieldFBInfo(fi *EncFieldInfo, baseOff uintptr, reason int32) *fbInfo {
+	if len(fi.PtrPath) == 0 {
+		return fieldFBInfo(fi, fieldContext{FieldOff: baseOff + fi.Offset}, reason)
+	}
+	fb := fieldFBInfo(fi, fieldContext{FieldOff: fi.Offset}, reason)
+	fb.PtrPath = slices.Clone(fi.PtrPath)
+	fb.PtrPath[0].SlotOffset += baseOff
+	return fb
 }
 
 func typeFBInfo(ti *EncTypeInfo, offset uintptr, reason int32) *fbInfo {
@@ -127,12 +143,15 @@ func compileBlueprint(et *EncTypeInfo) *Blueprint {
 
 	insts := runPasses(b.insts, b.nextLabel)
 	ops, fallbacks, annotations := lower(insts)
+	gain, rise := planIndent(insts)
 
 	return &Blueprint{
 		Name:        et.Type.String(),
 		Ops:         alignedOps(ops),
 		Fallbacks:   fallbacks,
 		Annotations: annotations,
+		IndentGain:  gain,
+		IndentRise:  rise,
 	}
 }
 
@@ -165,24 +184,27 @@ func compileBodyBlueprint(et *EncTypeInfo) *Blueprint {
 		return bp.(*Blueprint)
 	}
 
+	// The type is being compiled but has no entry to call: a value of it below
+	// the body needs its braces, which this code does not write, so the first
+	// reference gives it a subroutine of its own.
 	b := &irBuilder{
-		visiting: make(map[*EncTypeInfo]Label),
+		visiting: map[*EncTypeInfo]Label{et: InvalidLabel},
 	}
-	rootLabel := b.allocLabel()
-	b.visiting[et] = rootLabel
-	b.defineLabel(rootLabel)
 	emitStructBody(b, et.ResolveStruct(), 0)
 	b.emit(IRInst{Op: opRet})
 	drainCycleSubs(b)
 
 	insts := runPasses(b.insts, b.nextLabel)
 	ops, fallbacks, annotations := lower(insts)
+	gain, rise := planIndent(insts)
 
 	bp := &Blueprint{
 		Name:        et.Type.String() + " (body)",
 		Ops:         alignedOps(ops),
 		Fallbacks:   fallbacks,
 		Annotations: annotations,
+		IndentGain:  gain,
+		IndentRise:  rise,
 	}
 
 	actual, _ := bodyBlueprintCache.LoadOrStore(uintptr(et.Ptr), bp)
@@ -206,14 +228,8 @@ func emitStructBody(b *irBuilder, si *EncStructInfo, baseOff uintptr) {
 		if fi.TagFlags&typ.TagFlagReserveUnknown != 0 {
 			if len(fi.PtrPath) > 0 || fieldOff > math.MaxUint16 {
 				b.emit(IRInst{
-					Op: opFallback,
-					Fallback: &fbInfo{
-						TI:       fi.Type,
-						Offset:   fi.Offset,
-						Reason:   fbReasonSpread,
-						PtrPath:  fi.PtrPath,
-						TagFlags: fi.TagFlags,
-					},
+					Op:       opFallback,
+					Fallback: nestedFieldFBInfo(fi, baseOff, fbReasonSpread),
 				})
 				continue
 			}
@@ -233,14 +249,8 @@ func emitStructBody(b *irBuilder, si *EncStructInfo, baseOff uintptr) {
 			(fi.Type.Kind == typ.KindAny || fi.Type.Kind == typ.KindIface) {
 			if len(fi.PtrPath) > 0 || fieldOff > math.MaxUint16 {
 				b.emit(IRInst{
-					Op: opFallback,
-					Fallback: &fbInfo{
-						TI:       fi.Type,
-						Offset:   fi.Offset,
-						Reason:   fbReasonUnfold,
-						PtrPath:  fi.PtrPath,
-						TagFlags: fi.TagFlags,
-					},
+					Op:       opFallback,
+					Fallback: nestedFieldFBInfo(fi, baseOff, fbReasonUnfold),
 				})
 				continue
 			}
@@ -260,14 +270,10 @@ func emitStructBody(b *irBuilder, si *EncStructInfo, baseOff uintptr) {
 		// offsets: its bytes are in a pointee that may not exist. The blueprint
 		// has no way to express "walk a pointer, and skip this key entirely if it
 		// is nil", so the whole field goes to the Go fallback, which does both.
-		//
-		// baseOff is deliberately not folded in. The hops start from the struct
-		// this field was promoted into, and the fallback receives that struct's
-		// base, so adding an outer base here would double-count.
 		if len(fi.PtrPath) > 0 {
 			b.emit(IRInst{
 				Op:       opFallback,
-				Fallback: fieldFBInfo(fi, fieldContext{FieldOff: fi.Offset}, fbReasonViaPtr),
+				Fallback: nestedFieldFBInfo(fi, baseOff, fbReasonViaPtr),
 			})
 			continue
 		}
@@ -323,6 +329,11 @@ func emitStructBody(b *irBuilder, si *EncStructInfo, baseOff uintptr) {
 			}
 			reason := fallbackReasonFromFlags(fi.Type.TypeFlags, fi.TagFlags)
 			emitFieldFallback(b, fc, fieldFBInfo(fi, fc, reason))
+			continue
+		}
+
+		if nestsWithoutStruct(fi.Type) {
+			emitFieldFallback(b, fc, fieldFBInfo(fi, fc, fbReasonRecursive))
 			continue
 		}
 
@@ -587,6 +598,10 @@ func emitPointer(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
 
 func emitSlice(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
 	si := ti.ResolveSlice()
+	if !loopFitsPlan(ti) {
+		emitGoLoop(b, ti, fc)
+		return
+	}
 	if seqOp := seqOpcode(si.ElemType); seqOp != 0 {
 		b.emit(IRInst{
 			Op:       seqOp,
@@ -594,6 +609,7 @@ func emitSlice(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
 			KeyOff:   fc.KeyOff,
 			FieldOff: uint16(fc.FieldOff),
 			OperandA: 0, // slice: operand_a == 0
+			Fallback: typeFBInfo(ti, fc.FieldOff, fbReasonOverflow),
 		})
 		return
 	}
@@ -608,6 +624,7 @@ func emitSlice(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
 		FieldOff: uint16(fc.FieldOff),
 		OperandA: int32(si.ElemSize),
 		Target:   afterLabel,
+		Fallback: typeFBInfo(ti, fc.FieldOff, fbReasonOverflow),
 	})
 
 	b.defineLabel(bodyLabel)
@@ -623,8 +640,32 @@ func emitSlice(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
 	b.defineLabel(afterLabel)
 }
 
+// loopFitsPlan reports whether the loop ops can hold the numbers of the slice or
+// array type ti: 16 bits for the length of an array, an int32 for the distance
+// between elements. The low 16 bits an array op keeps of its element size only
+// tell a sequence op that it reads an array.
+func loopFitsPlan(ti *EncTypeInfo) bool {
+	if ti.Kind == typ.KindArray {
+		ai := ti.ResolveArray()
+		return ai.ArrayLen <= math.MaxUint16 && ai.ElemSize <= math.MaxInt32
+	}
+	return ti.ResolveSlice().ElemSize <= math.MaxInt32
+}
+
+// emitGoLoop hands a slice or array to its Encode, which loops in Go for the
+// types loopFitsPlan refuses.
+func emitGoLoop(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
+	fb := typeFBInfo(ti, fc.FieldOff, fbReasonOverflow)
+	fb.KeyBytes = keyPoolBytes(fc.KeyOff, fc.KeyLen)
+	emitFieldFallback(b, fc, fb)
+}
+
 func emitArray(b *irBuilder, ti *EncTypeInfo, fc fieldContext) {
 	ai := ti.ResolveArray()
+	if !loopFitsPlan(ti) {
+		emitGoLoop(b, ti, fc)
+		return
+	}
 	if seqOp := seqOpcode(ai.ElemType); seqOp != 0 {
 		packed := int32(ai.ElemSize&0xFFFF) | int32(ai.ArrayLen&0xFFFF)<<16
 		b.emit(IRInst{
@@ -927,6 +968,14 @@ func emitTypeBody(b *irBuilder, elemTI *EncTypeInfo) {
 		return
 	}
 
+	if nestsWithoutStruct(elemTI) {
+		b.emit(IRInst{
+			Op:       opFallback,
+			Fallback: typeFBInfo(elemTI, 0, fbReasonRecursive),
+		})
+		return
+	}
+
 	switch elemTI.Kind {
 	case typ.KindBool,
 		typ.KindInt, typ.KindInt8, typ.KindInt16, typ.KindInt32, typ.KindInt64,
@@ -1012,6 +1061,40 @@ func emitTypeBody(b *irBuilder, elemTI *EncTypeInfo) {
 			Op:       opFallback,
 			Fallback: typeFBInfo(elemTI, 0, fbReasonUnknown),
 		})
+	}
+}
+
+// nestsWithoutStruct reports whether the element types below ti lead back to one
+// of them through slices, arrays, maps and pointers alone, as in type S []S.
+// Such a type has no finite inline plan, and only a struct has a subroutine to
+// call, so the plan hands its values to the type's Encode, a loop in Go.
+func nestsWithoutStruct(ti *EncTypeInfo) bool {
+	var seen map[*EncTypeInfo]bool
+	for {
+		if ti.TypeFlags&(EncTypeFlagHasMarshalFn|EncTypeFlagHasTextMarshalFn) != 0 {
+			return false
+		}
+		var next *EncTypeInfo
+		switch ti.Kind {
+		case typ.KindSlice:
+			next = ti.ResolveSlice().ElemType
+		case typ.KindArray:
+			next = ti.ResolveArray().ElemType
+		case typ.KindMap:
+			next = ti.ResolveMap().ValType
+		case typ.KindPointer:
+			next = ti.ResolvePointer().ElemType
+		default:
+			return false
+		}
+		if seen[ti] {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[*EncTypeInfo]bool)
+		}
+		seen[ti] = true
+		ti = next
 	}
 }
 

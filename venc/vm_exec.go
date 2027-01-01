@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"unsafe"
 
+	"github.com/velox-io/json/gort"
+	"github.com/velox-io/json/internal/valueabi"
 	"github.com/velox-io/json/native/encvm"
 	"github.com/velox-io/json/typ"
 	"github.com/velox-io/json/value"
@@ -197,6 +199,10 @@ func (es *encodeState) execVMLoop(ctx *VjExecCtx, bp *Blueprint, vmExec func(uns
 					if err := es.handleValueYield(ctx, activeBP); err != nil {
 						return err
 					}
+				} else if fb := activeBP.Fallbacks[int(ctx.PC)]; fb != nil && isSliceLoop(opHdrAt(activeBP.Ops, ctx.PC).OpType) {
+					if err := es.handleLongSliceYield(ctx, activeBP, fb); err != nil {
+						return err
+					}
 				} else {
 					if err := es.handleFallbackYield(ctx, activeBP); err != nil {
 						return err
@@ -216,6 +222,9 @@ func (es *encodeState) execVMLoop(ctx *VjExecCtx, bp *Blueprint, vmExec func(uns
 				if err := es.handleOmitZeroYield(ctx, activeBlueprint(ctx, bp)); err != nil {
 					return err
 				}
+
+			case yieldValueDeep:
+				es.handleValueDeepYield(ctx)
 
 			default:
 				return fmt.Errorf("venc: unknown yield reason %d", vmstateGetYield(ctx.VMState))
@@ -285,6 +294,9 @@ func (es *encodeState) handleIfaceCacheMiss(ctx *VjExecCtx, bp *Blueprint) error
 		if err != nil {
 			return err
 		}
+		if bodyBP.IndentGain > maxSwitchGain {
+			return es.unfoldInGo(ctx, ifacePtr, hdr.Flags&opFlagIfaceField != 0, vmstateGetFirst(ctx.VMState))
+		}
 		// A struct the interface stores in its data word starts at the word;
 		// a boxed struct or a pointer case starts where the word points.
 		var bodyFlags uint8
@@ -346,6 +358,9 @@ func (es *encodeState) ensureIfaceEntry(typePtr unsafe.Pointer, rtype reflect.Ty
 			fullBP = ti.getBlueprint()
 		default:
 		}
+	}
+	if fullBP != nil && fullBP.IndentGain > maxSwitchGain {
+		fullBP = nil // yields to Go
 	}
 	// A type the interface stores in its data word (a pointer, a map, a
 	// single-pointer struct or array) is encoded from the word itself, not
@@ -540,6 +555,52 @@ func (es *encodeState) handleValueYield(ctx *VjExecCtx, bp *Blueprint) error {
 	return nil
 }
 
+// handleValueDeepYield writes the container a compact tape walk stopped at,
+// which its kindstack cannot hold, and moves the walk past it. The walk wrote
+// the separator and left its flags as after an element, and the pc stays: the
+// op resumes the walk from its frame.
+func (es *encodeState) handleValueDeepYield(ctx *VjExecCtx) {
+	frame := &ctx.Stack[vmstateGetStackDepth(ctx.VMState)-1]
+	desc := valueabi.Load(frame.walkValue())
+	cursor := frame.walkCursor()
+	idx := int(*cursor)
+	es.appendTapeElem(&desc, idx)
+	*cursor = int32(desc.ValueEnd(idx))
+}
+
+// isSliceLoop reports the ops that loop over a slice.
+func isSliceLoop(op uint16) bool {
+	switch op {
+	case opSliceBegin, opSeqFloat64, opSeqInt, opSeqInt64, opSeqString:
+		return true
+	}
+	return false
+}
+
+// handleLongSliceYield writes a slice with more elements than the int32
+// iteration index of a frame counts. The op yields before it writes anything.
+func (es *encodeState) handleLongSliceYield(ctx *VjExecCtx, bp *Blueprint, fb *fbInfo) error {
+	hdr := opHdrAt(bp.Ops, ctx.PC)
+	if !vmstateGetFirst(ctx.VMState) {
+		es.buf = append(es.buf, ',')
+		es.writeIndent(ctx)
+	}
+	if hdr.KeyLen > 0 {
+		es.buf = append(es.buf, keyPoolBytes(hdr.KeyOff, hdr.KeyLen)...)
+		es.writeKeySpace(ctx)
+	}
+	sh := (*SliceHeader)(unsafe.Add(ctx.CurBase, fb.Offset))
+	if err := es.encodeElems(fb.TI.ResolveSlice().ElemType, sh.Data, sh.Len); err != nil {
+		return err
+	}
+	if hdr.OpType == opSliceBegin {
+		ctx.PC += opExtAt(bp.Ops, ctx.PC).OperandB + 16 // the body and SLICE_END
+	}
+	ctx.PC += 16
+	ctx.VMState &^= vjStFirstBit
+	return nil
+}
+
 // handleValueSpreadYield serves a yield whose op is OP_VALUE_SPREAD itself
 // (depth guard or non-object root): the fb entry carries the same field
 // coordinates as the op.
@@ -568,7 +629,7 @@ func (es *encodeState) spreadFromYield(ctx *VjExecCtx, bp *Blueprint, fb *fbInfo
 	fieldPtr := unsafe.Add(fieldBase, fb.Offset)
 
 	first := isFirst
-	if err := es.appendTapeSpread((*value.Value)(fieldPtr), &first); err != nil {
+	if err := es.appendTapeSpread((*value.Value)(fieldPtr), &first, false); err != nil {
 		return err
 	}
 	ctx.PC += 8
@@ -641,13 +702,28 @@ func unfoldInPlace(rtype reflect.Type) bool {
 }
 
 // unfoldInGo emits the fields of the case the inline variant field at
-// ifacePtr holds: the cold mirror of the body-only Blueprint. Field order,
-// omitempty, keys, and the comma state follow emitStructBody's compiled
-// form. It resumes the VM past the unfold op.
+// ifacePtr holds and resumes the VM past the unfold op.
 func (es *encodeState) unfoldInGo(ctx *VjExecCtx, ifacePtr unsafe.Pointer, ifaceField bool, isFirst bool) error {
+	first := isFirst
+	if err := es.appendCaseMembers(ifacePtr, ifaceField, &first, false); err != nil {
+		return err
+	}
+	ctx.PC += 8
+	if !first {
+		ctx.VMState &^= vjStFirstBit
+	}
+	return nil
+}
+
+// appendCaseMembers writes the fields of the case the inline variant field at
+// ifacePtr holds into the host object: the cold mirror of the body-only
+// Blueprint. Field order, omitempty, keys, and the comma state follow
+// emitStructBody's compiled form. ownLine says that the host's first member
+// starts its own line, as in the interpreter; the VM writes that line break
+// with the opening brace.
+func (es *encodeState) appendCaseMembers(ifacePtr unsafe.Pointer, ifaceField bool, first *bool, ownLine bool) error {
 	rtype, dataPtr, ok := unfoldCase(ifacePtr, ifaceField)
 	if !ok {
-		ctx.PC += 8
 		return nil
 	}
 	ti, err := unfoldStructTI(rtype)
@@ -656,7 +732,12 @@ func (es *encodeState) unfoldInGo(ctx *VjExecCtx, ifacePtr unsafe.Pointer, iface
 	}
 	si := ti.ResolveStruct()
 
-	first := isFirst
+	// A case may hold a variant in turn, so a value can contain itself here.
+	// The interface's words identify it: the fields may be those of a copy.
+	words := (*[2]unsafe.Pointer)(ifacePtr)
+	if err := es.enter(openValue{rtype: gort.TypePtr(rtype), ptr: words[1], n: boxedValue}); err != nil {
+		return err
+	}
 	for i := range si.Fields {
 		fi := &si.Fields[i]
 		// The offset is relative to the base the hops reach for promoted
@@ -670,21 +751,46 @@ func (es *encodeState) unfoldInGo(ctx *VjExecCtx, ifacePtr unsafe.Pointer, iface
 			fbase = hopBase
 		}
 		fptr := unsafe.Add(fbase, uintptr(fi.Offset))
+		// These have no key of their own, or commit it with their first element.
+		switch {
+		case fi.TagFlags&typ.TagFlagReserveUnknown != 0:
+			if err := es.appendTapeSpread((*value.Value)(fptr), first, ownLine); err != nil {
+				return err
+			}
+			continue
+		case fi.TagFlags&typ.TagFlagEmbed != 0 && (fi.Type.Kind == typ.KindAny || fi.Type.Kind == typ.KindIface):
+			if err := es.appendCaseMembers(fptr, fi.Type.Kind == typ.KindIface, first, ownLine); err != nil {
+				return err
+			}
+			continue
+		case fi.Type.Kind == typ.KindStream:
+			prefix := streamPrefixNative
+			if ownLine {
+				prefix = streamPrefixInterp
+			}
+			err := es.encodeStreamField(fi.Type, fptr, prefix, true, fi.KeyBytes,
+				fi.TagFlags&EncTagFlagOmitEmpty != 0, *first, false)
+			if err == errStreamOmitted {
+				continue
+			} else if err != nil {
+				return err
+			}
+			*first = false
+			continue
+		}
 		if fi.TagFlags&EncTagFlagOmitZero != 0 && fi.OmitZeroFn != nil && fi.OmitZeroFn(fptr) {
 			continue
 		}
 		if fi.TagFlags&EncTagFlagOmitEmpty != 0 && fi.IsZeroFn != nil && fi.IsZeroFn(fptr) {
 			continue
 		}
-		if !first {
+		if !*first {
 			es.buf = append(es.buf, ',')
-			if es.indentString != "" {
-				es.appendNewlineIndent()
-			}
-		} else if es.indentString != "" {
+		}
+		if es.indentString != "" && (ownLine || !*first) {
 			es.appendNewlineIndent()
 		}
-		first = false
+		*first = false
 		es.buf = append(es.buf, fi.KeyBytes...)
 		if es.indentString != "" {
 			es.buf = append(es.buf, ' ')
@@ -693,11 +799,7 @@ func (es *encodeState) unfoldInGo(ctx *VjExecCtx, ifacePtr unsafe.Pointer, iface
 			return err
 		}
 	}
-
-	ctx.PC += 8
-	if !first {
-		ctx.VMState &^= vjStFirstBit
-	}
+	es.leave()
 	return nil
 }
 

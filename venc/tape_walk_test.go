@@ -59,7 +59,7 @@ func TestTapeWalkValueParity(t *testing.T) {
 func TestTapeWalkValueIndent(t *testing.T) {
 	v := tapeWalkParse(t, `{"a":[1,{"b":true}],"e":{},"z":[]}`)
 	es := acquireEncodeState()
-	es.indentString = "  "
+	es.indentPrefix, es.indentString = "", "  "
 	es.indentDepth = 0
 	if err := es.appendTapeValue(&v); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestTapeWalkSpread(t *testing.T) {
 		v := tapeWalkParse(t, c.src)
 		es := acquireEncodeState()
 		first := c.first0
-		if err := es.appendTapeSpread(&v, &first); err != nil {
+		if err := es.appendTapeSpread(&v, &first, true); err != nil {
 			t.Fatalf("appendTapeSpread(%s): %v", c.src, err)
 		}
 		if string(es.buf) != c.want {
@@ -104,7 +104,7 @@ func TestTapeWalkSpreadZero(t *testing.T) {
 	var v value.Value
 	es := acquireEncodeState()
 	first := true
-	if err := es.appendTapeSpread(&v, &first); err != nil {
+	if err := es.appendTapeSpread(&v, &first, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(es.buf) != 0 || !first {
@@ -118,7 +118,7 @@ func TestTapeWalkSpreadNonObject(t *testing.T) {
 	v := tapeWalkParse(t, `[1]`)
 	es := acquireEncodeState()
 	first := true
-	if err := es.appendTapeSpread(&v, &first); err == nil {
+	if err := es.appendTapeSpread(&v, &first, true); err == nil {
 		t.Fatalf("spread of array: want error, wrote %q", es.buf)
 	} else if !strings.Contains(err.Error(), "non-object") {
 		t.Errorf("error = %v, want non-object mention", err)

@@ -12,13 +12,14 @@
  * are member keys.
  *
  * The walk bound is the root word's paired close index (plus one in full
- * mode): the loop exits when the cursor passes it, so a kindstack whose
- * bits shift out past 16 open containers cannot truncate output. Compact
- * builds (VJ_COMPACT_INDENT) exploit that by carrying no depth state at
- * all: the prefix is a bare comma and the guard scan is compiled out, so
- * nesting depth is unbounded. Indent builds keep vj_tape_max_depth: the
- * per-container indent depth is the kindstack popcount and the indent
- * template is finite.
+ * mode): the loop exits when the cursor passes it.
+ *
+ * The kindstack holds 16 open containers. Compact builds
+ * (VJ_COMPACT_INDENT) stop at a container below them
+ * (VJ_TAPE_WALK_DEEP); Go writes that one container and the walk goes on
+ * after it, so only the deep parts of a value leave the VM. Indent builds
+ * keep vj_tape_max_depth: the per-container indent depth is the kindstack
+ * popcount and the indent template is finite.
  *
  * Loop state (cursor, kindstack, flags) lives in locals and is committed
  * to the frame only at the exits, so a window-full retry never re-emits an
@@ -134,6 +135,10 @@ typedef struct VjTapeWalkCtx {
 enum {
   VJ_TAPE_WALK_BUF_FULL = 1,
   VJ_TAPE_WALK_DONE     = 2,
+  /* The word at the cursor opens a container the kindstack cannot hold. Its
+   * prefix is written and the flags are those of a finished element: Go
+   * writes the container and moves the cursor past it. */
+  VJ_TAPE_WALK_DEEP = 3,
 };
 
 #ifdef VJ_COMPACT_INDENT
@@ -203,9 +208,8 @@ INLINE int32_t vj_tw_skip_seams_h(const uint64_t *tape, int32_t base, uint32_t s
 #ifndef VJ_COMPACT_INDENT
 /* Max container nesting within the Value, counted over the words its view
  * exposes. Root scalars report 0. Bounds the walk's kindstack depth and
- * the indent template levels the walk will touch. Compact builds need
- * neither: the kindstack overflow is benign there (cursor-bounded exit)
- * and no indent exists. */
+ * the indent template levels the walk will touch. Compact builds have no
+ * indent and bound the kindstack in the walk itself. */
 NOINLINE static int32_t vj_tape_max_depth(const GoValue *v) {
   const uint64_t *tape = (const uint64_t *)v->doc->tape.data;
   const int32_t b      = v->base;
@@ -493,14 +497,23 @@ L_open: {
   if (comma) *buf++ = ',';
 #ifndef VJ_COMPACT_INDENT
   if (ind_depth >= 0) buf = vj_tw_write_indent(buf, ind, ind_depth);
+#else
+  if (UNLIKELY(kinds >> 31)) {
+    flags             = (flags & ~(uint32_t)VJ_WALK_AFTER_KEY) | VJ_WALK_PENDING_COMMA | VJ_WALK_WROTE_ANY;
+    f->walk.cursor    = cur;
+    f->walk.kindstack = kinds;
+    f->walk.flags     = flags;
+    *bufp             = buf;
+    return VJ_TAPE_WALK_DEEP;
+  }
 #endif
   *buf++ = (tb == '{') ? '{' : '[';
   /* Push the container kind: two bits per container (a marker bit plus
    * the kind), so every push sets exactly one bit. The popcount is the
    * open-container depth, the low pair names the current container
-   * (0b10 array, 0b11 object), and a pop is a plain right shift. Bits
-   * shifted out past 16 containers are dead state: the exit is cursor
-   * bounded and only the low pair is live. */
+   * (0b10 array, 0b11 object), and a pop is a plain right shift. The top
+   * marker is clear here: compact builds check it above, indent builds
+   * refuse a deeper value before the walk. */
   kinds = (kinds << 2) | 0b10 | (uint32_t)(tb == '{');
   cur++;
   flags = (flags & ~(uint32_t)(VJ_WALK_PENDING_COMMA | VJ_WALK_AFTER_KEY)) | VJ_WALK_WROTE_ANY;

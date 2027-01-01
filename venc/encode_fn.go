@@ -20,7 +20,7 @@ func bindEncodeFn(ti *EncTypeInfo) {
 	// handler (vm_exec intercepts opValue yields).
 	if ti.Kind == typ.KindValue {
 		ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
-			return es.exec(ti.getBlueprint(), ptr)
+			return es.exec(ti, ptr)
 		}
 		return
 	}
@@ -102,7 +102,7 @@ func bindEncodeFn(ti *EncTypeInfo) {
 			return
 		}
 		ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
-			return es.exec(ti.getBlueprint(), ptr)
+			return es.exec(ti, ptr)
 		}
 
 	case typ.KindSlice:
@@ -116,6 +116,20 @@ func bindEncodeFn(ti *EncTypeInfo) {
 				}
 				return es.encodeByteSlice(sh)
 			}
+		} else if nestsWithoutStruct(ti) || !loopFitsPlan(ti) {
+			ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
+				sh := (*SliceHeader)(ptr)
+				if sh.Data == nil {
+					es.buf = append(es.buf, litNull...)
+					return nil
+				}
+				if err := es.enter(openValue{rtype: ti.Ptr, ptr: sh.Data, n: sh.Len}); err != nil {
+					return err
+				}
+				err := es.encodeElems(si.ElemType, sh.Data, sh.Len)
+				es.leave()
+				return err
+			}
 		} else {
 			ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
 				sh := (*SliceHeader)(ptr)
@@ -123,20 +137,33 @@ func bindEncodeFn(ti *EncTypeInfo) {
 					es.buf = append(es.buf, litNull...)
 					return nil
 				}
-				return es.exec(ti.getBlueprint(), ptr)
+				return es.exec(ti, ptr)
 			}
 		}
 
 	case typ.KindArray:
+		if nestsWithoutStruct(ti) || !loopFitsPlan(ti) {
+			ai := ti.ResolveArray()
+			ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
+				if err := es.enter(openValue{rtype: ti.Ptr, ptr: ptr}); err != nil {
+					return err
+				}
+				err := es.encodeElems(ai.ElemType, ptr, ai.ArrayLen)
+				es.leave()
+				return err
+			}
+			return
+		}
 		ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
-			return es.exec(ti.getBlueprint(), ptr)
+			return es.exec(ti, ptr)
 		}
 
 	case typ.KindMap:
 		mi := ti.ResolveMap()
 		ti.Encode = func(es *encodeState, ptr unsafe.Pointer) error {
-			if mi.IsStringKey && !es.inVM && es.useNativeVM {
-				return es.exec(ti.getBlueprint(), ptr)
+			// Only for a native run: the interpreter hands the map back here.
+			if mi.IsStringKey && !es.inVM && es.useNativeVM && es.runsNative(ti.getBlueprint()) {
+				return es.exec(ti, ptr)
 			}
 			if mi.MapKind == typ.MapVariantStrStr {
 				return es.encodeMapStringString(ptr)
@@ -152,7 +179,12 @@ func bindEncodeFn(ti *EncTypeInfo) {
 				es.buf = append(es.buf, litNull...)
 				return nil
 			}
-			return pi.ElemType.Encode(es, elemPtr)
+			if err := es.enter(openValue{rtype: ti.Ptr, ptr: elemPtr}); err != nil {
+				return err
+			}
+			err := pi.ElemType.Encode(es, elemPtr)
+			es.leave()
+			return err
 		}
 
 	case typ.KindStream:

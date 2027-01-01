@@ -30,9 +30,10 @@ func (es *encodeState) appendTapeValue(v *value.Value) error {
 // appendTapeSpread writes the members of the object at the Value's cursor
 // inline: keys and values with separators, but no enclosing braces. The
 // caller owns the comma state: the first emitted member consumes *first, and
-// an empty or zero Value leaves it untouched. A non-object Value is a misuse
-// of a decode-side construct and reports an error.
-func (es *encodeState) appendTapeSpread(v *value.Value, first *bool) error {
+// an empty or zero Value leaves it untouched. ownLine is as in
+// appendCaseMembers. A non-object Value is a misuse of a decode-side construct
+// and reports an error.
+func (es *encodeState) appendTapeSpread(v *value.Value, first *bool, ownLine bool) error {
 	desc := valueabi.Load(unsafe.Pointer(v))
 	if !desc.HasTape() {
 		return nil
@@ -47,10 +48,10 @@ func (es *encodeState) appendTapeSpread(v *value.Value, first *bool) error {
 		if !*first {
 			es.buf = append(es.buf, ',')
 		}
-		*first = false
-		if es.indentString != "" {
+		if es.indentString != "" && (ownLine || !*first) {
 			es.appendNewlineIndent()
 		}
+		*first = false
 		es.appendTapeString(&desc, cur)
 		if es.indentString != "" {
 			es.buf = append(es.buf, ':', ' ')

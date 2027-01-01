@@ -191,11 +191,13 @@ func quotedEncodeFn(ti *EncTypeInfo) EncodeFn {
 				es.buf = append(es.buf, litNull...)
 				return nil
 			}
-			elem := ti.ResolvePointer().ElemType
-			if fn := quotedEncodeFn(elem); fn != nil {
-				return fn(es, elemPtr)
+			if err := es.enter(openValue{rtype: ti.Ptr, ptr: elemPtr}); err != nil {
+				return err
 			}
-			return elem.Encode(es, elemPtr)
+			elem := ti.ResolvePointer().ElemType
+			err := es.encodeFieldValue(elem, quotedEncodeFn(elem), elemPtr)
+			es.leave()
+			return err
 		}
 	}
 	return nil
@@ -440,6 +442,9 @@ func (es *encodeState) encodeMapGeneric(mi *EncMapInfo, ptr unsafe.Pointer) erro
 		return nil
 	}
 
+	if err := es.enter(openValue{rtype: mi.MapRType, ptr: mp}); err != nil {
+		return err
+	}
 	es.buf = append(es.buf, '{')
 	first := true
 
@@ -496,6 +501,7 @@ func (es *encodeState) encodeMapGeneric(mi *EncMapInfo, ptr unsafe.Pointer) erro
 		}
 		mapsIterNext(&it)
 	}
+	es.leave()
 
 	if es.indentString != "" {
 		es.indentDepth--
@@ -503,6 +509,38 @@ func (es *encodeState) encodeMapGeneric(mi *EncMapInfo, ptr unsafe.Pointer) erro
 	}
 
 	es.buf = append(es.buf, '}')
+	return nil
+}
+
+// encodeElems writes the n elements at data as an array: the Go loop for the
+// types nestsWithoutStruct reports and loopFitsPlan refuses, and for slices of
+// more than math.MaxInt32 elements.
+func (es *encodeState) encodeElems(elem *EncTypeInfo, data unsafe.Pointer, n int) error {
+	if n == 0 {
+		es.buf = append(es.buf, litArr...)
+		return nil
+	}
+	indent := es.indentString != ""
+	es.buf = append(es.buf, '[')
+	if indent {
+		es.indentDepth++
+	}
+	for i := range n {
+		if i > 0 {
+			es.buf = append(es.buf, ',')
+		}
+		if indent {
+			es.appendNewlineIndent()
+		}
+		if err := elem.Encode(es, unsafe.Add(data, uintptr(i)*elem.Size)); err != nil {
+			return err
+		}
+	}
+	if indent {
+		es.indentDepth--
+		es.appendNewlineIndent()
+	}
+	es.buf = append(es.buf, ']')
 	return nil
 }
 
@@ -592,6 +630,9 @@ func (es *encodeState) encodeAnySlice(arr []any) error {
 		return nil
 	}
 
+	if err := es.enter(openValue{rtype: anySliceRType, ptr: unsafe.Pointer(unsafe.SliceData(arr)), n: len(arr)}); err != nil {
+		return err
+	}
 	es.buf = append(es.buf, '[')
 
 	if es.indentString != "" {
@@ -636,6 +677,7 @@ func (es *encodeState) encodeAnySlice(arr []any) error {
 			}
 		}
 	}
+	es.leave()
 
 	if es.indentString != "" {
 		es.indentDepth--
@@ -656,6 +698,9 @@ func (es *encodeState) encodeAnyMap(mp map[string]any) error {
 		return nil
 	}
 
+	if err := es.enter(openValue{rtype: anyMapRType, ptr: *(*unsafe.Pointer)(unsafe.Pointer(&mp))}); err != nil {
+		return err
+	}
 	es.buf = append(es.buf, '{')
 	first := true
 
@@ -710,6 +755,7 @@ func (es *encodeState) encodeAnyMap(mp map[string]any) error {
 			}
 		}
 	}
+	es.leave()
 
 	if es.indentString != "" {
 		es.indentDepth--
@@ -730,33 +776,43 @@ func addressableCopy(ti *EncTypeInfo, src unsafe.Pointer) unsafe.Pointer {
 }
 
 func (es *encodeState) encodeAnyReflect(v any) error {
-	rv := reflect.ValueOf(v)
-	if !rv.IsValid() {
+	if v == nil {
 		es.buf = append(es.buf, litNull...)
 		return nil
 	}
+	rt := reflect.TypeOf(v)
+	words := (*[2]unsafe.Pointer)(unsafe.Pointer(&v))
+	data := words[1]
 
-	for rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
+	if rt.Kind() == reflect.Pointer {
+		if data == nil {
 			es.buf = append(es.buf, litNull...)
 			return nil
 		}
-		rv = rv.Elem()
+		if err := es.enter(openValue{rtype: words[0], ptr: data}); err != nil {
+			return err
+		}
+		// Reached through a pointer: encode in place.
+		err := encElemTypeInfoOf(uintptr(words[0]), rt).Encode(es, data)
+		es.leave()
+		return err
 	}
 
-	ti := EncTypeInfoOf(rv.Type())
-
-	// Reached through a pointer: encode in place.
-	if rv.CanAddr() {
-		return ti.Encode(es, rv.Addr().UnsafePointer())
-	}
+	ti := EncTypeInfoOf(rt)
 	// Otherwise the value is v's payload. A boxed value no method can write
 	// is read in its box. A value in the data word has no address of its
 	// own, and one a method may write must not be shared: both are copied.
-	if !typ.IsDirectIface(rv.Type()) && ti.TypeFlags&EncTypeFlagNeedsAddr == 0 {
-		return ti.Encode(es, (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1])
+	if !typ.IsDirectIface(rt) && ti.TypeFlags&EncTypeFlagNeedsAddr == 0 {
+		return ti.Encode(es, data)
 	}
-	tmp := reflect.New(rv.Type())
-	tmp.Elem().Set(rv)
-	return ti.Encode(es, tmp.UnsafePointer())
+	// A copy has a new address each time, so only the payload tells that the
+	// value is already open.
+	if err := es.enter(openValue{rtype: words[0], ptr: data, n: boxedValue}); err != nil {
+		return err
+	}
+	tmp := reflect.New(rt)
+	tmp.Elem().Set(reflect.ValueOf(v))
+	err := ti.Encode(es, tmp.UnsafePointer())
+	es.leave()
+	return err
 }

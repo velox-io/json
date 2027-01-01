@@ -36,6 +36,11 @@ func BufSize(n int) Options { return vopt.BufSize(n) }
 // place. Interface payloads, map keys and map values are not addressable:
 // the method receives a copy and its writes through the receiver are
 // discarded. The same holds for every encoding entry point.
+//
+// A value that contains itself returns an error, as does one nested too deeply:
+// the limit is about 100000 levels, and lower for some types. A MarshalJSON or
+// MarshalText method that calls Marshal starts a new count, so it must not
+// encode a value that leads back to its receiver.
 func Marshal[T any](v T, opts ...MarshalOption) ([]byte, error) {
 	return venc.Marshal(v, opts...)
 }

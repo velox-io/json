@@ -451,6 +451,9 @@ vj_op_slice_begin: {
    *   operand_b = body byte length (excluding SLICE_END)
    * This lets nil/empty slices jump over the whole loop body in one step. */
 
+  /* Go writes a slice the int32 iteration index cannot count. */
+  if (UNLIKELY(sl->len > INT32_MAX)) goto vj_op_yield;
+
   VM_CHECK(op->key_len + 1 + 4 + VM_INDENT_PAD(indent_depth) + VM_KEY_SPACE + VM_INDENT_PAD(indent_depth + 1));
   VM_WRITE_KEY();
 
@@ -1768,8 +1771,8 @@ vj_state_value_walk_enter: {
   /* Guards before any write. Indent mode bounds the walk by the template
    * depth and the kindstack popcount, so it prescans the nesting first;
    * deeper values yield to Go, whose recursive walk has no depth bound.
-   * Compact mode needs no guard: the walk's exit is cursor-bounded, so a
-   * kindstack shifted past 16 containers cannot truncate output. */
+   * Compact mode needs no guard: its walk hands Go each container the
+   * kindstack cannot hold. */
 #ifndef VJ_COMPACT_INDENT
   {
     int32_t maxd  = vj_tape_max_depth(v);
@@ -1845,6 +1848,16 @@ vj_state_value_walk_run: {
     f->state |= VJ_FRAME_STATE_ACTIVE;
     VM_SAVE_AND_RETURN(VJ_EXIT_BUF_FULL);
   }
+#ifdef VJ_COMPACT_INDENT
+  if (UNLIKELY(action == VJ_TAPE_WALK_DEEP)) {
+    /* Go writes the container at the cursor and moves the cursor past it;
+     * the op re-executes and resumes the walk like after a full window. */
+    f->state |= VJ_FRAME_STATE_ACTIVE;
+    VM_TRACE_YIELD(op->op_type);
+    VJ_ST_SET_YIELD(vmstate, VJ_YIELD_VALUE_DEEP);
+    VM_SAVE_AND_RETURN(VJ_EXIT_YIELD);
+  }
+#endif
 
   /* Done. Full mode always wrote the value, so the host's next field gets a
    * comma. Spread mode clears the latch only when a member was emitted: an

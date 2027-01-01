@@ -265,7 +265,7 @@ func (es *encodeState) interp(ctx *VjExecCtx, bp *Blueprint, base unsafe.Pointer
 
 		case opValueSpread:
 			v := (*value.Value)(unsafe.Add(base, uintptr(hdr.FieldOff)))
-			if err := es.appendTapeSpread(v, &first); err != nil {
+			if err := es.appendTapeSpread(v, &first, true); err != nil {
 				return err
 			}
 			pc += 8
@@ -419,6 +419,19 @@ func (es *encodeState) interp(ctx *VjExecCtx, bp *Blueprint, base unsafe.Pointer
 
 			if sh.Data == nil {
 				es.buf = append(es.buf, litNull...)
+				pc += 16 + bodyLen + 16
+				continue
+			}
+
+			// The iteration index of a frame is an int32.
+			if sh.Len > math.MaxInt32 {
+				fb, ok := bp.Fallbacks[int(pc)]
+				if !ok {
+					return fmt.Errorf("venc: interp: slice at PC=%d with no fallback info", pc)
+				}
+				if err := es.encodeElems(fb.TI.ResolveSlice().ElemType, sh.Data, sh.Len); err != nil {
+					return err
+				}
 				pc += 16 + bodyLen + 16
 				continue
 			}
@@ -622,6 +635,24 @@ func (es *encodeState) interp(ctx *VjExecCtx, bp *Blueprint, base unsafe.Pointer
 			}
 			fieldPtr := unsafe.Add(fieldBase, fb.Offset)
 
+			// A reserve-unknown Value or an inline variant the plan cannot
+			// address, through a pointer or by its offset, has no key: its
+			// members continue this object.
+			if fb.Reason == fbReasonSpread {
+				if err := es.appendTapeSpread((*value.Value)(fieldPtr), &first, true); err != nil {
+					return err
+				}
+				pc += 8
+				continue
+			}
+			if fb.Reason == fbReasonUnfold {
+				if err := es.appendCaseMembers(fieldPtr, fb.TI.Kind == typ.KindIface, &first, true); err != nil {
+					return err
+				}
+				pc += 8
+				continue
+			}
+
 			// A Stream field runs the OnWrite producer with lazy member
 			// commitment; the generic omitempty and prefix logic below does
 			// not apply to it.
@@ -655,13 +686,13 @@ func (es *encodeState) interp(ctx *VjExecCtx, bp *Blueprint, base unsafe.Pointer
 			if !first {
 				es.buf = append(es.buf, ',')
 			}
-			// Key protocol must match interpWriteKey: in indent mode every key
-			// (first or not) is preceded by newline+indent and followed by a
-			// space. The pool key and fb.KeyBytes are alternative sources;
-			// both take the same indent decoration.
-			if indent {
+			// The line break and the space after a key follow interpWriteKey.
+			// The pool key and fb.KeyBytes are alternative sources; both take
+			// the same indent decoration.
+			if indent && (hdr.KeyLen > 0 || len(fb.KeyBytes) > 0 || !first || elemNL) {
 				es.appendNewlineIndent()
 			}
+			elemNL = false
 			if hdr.KeyLen > 0 {
 				es.buf = append(es.buf, keyPoolBytes(hdr.KeyOff, hdr.KeyLen)...)
 				if indent {

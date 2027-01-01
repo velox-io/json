@@ -217,6 +217,15 @@ func (es *encodeState) encodeStreamField(
 	}
 	defer func() { es.indentDepth = d.savedIndent }()
 
+	if err := es.enter(openValue{rtype: sti.Ptr, ptr: ptr}); err != nil {
+		return err
+	}
+	level := es.nest
+	defer func() {
+		es.unwindNest(level)
+		es.leave()
+	}()
+
 	act := reflect.NewAt(sti.Type, ptr).Interface().(writeActivator)
 	configured, err := act.ActivateWrite(d)
 	if err != nil {
