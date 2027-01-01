@@ -26,18 +26,30 @@ func init() {
 	}
 }
 
-// MapsIter is a stack-allocatable buffer matching maps.Iter (96 bytes).
-// Uses uintptr to prevent GC from misinterpreting internal fields as pointers.
+// MapsIter is a stack-allocatable mirror of maps.Iter (96 bytes). Its pointer
+// fields must be typed as pointers: once the caller's last use of the map is
+// behind it, the iterator alone keeps the map and its tables reachable.
 type MapsIter struct {
-	buf [12]uintptr
+	key         unsafe.Pointer
+	elem        unsafe.Pointer
+	typ         unsafe.Pointer
+	m           unsafe.Pointer
+	entryOffset uint64
+	dirOffset   uint64
+	clearSeq    uint64
+	globalDepth uint8
+	dirIdx      int
+	tab         unsafe.Pointer
+	group       unsafe.Pointer
+	entryIdx    uint64
 }
 
 func MapsIterKey(it *MapsIter) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&it.buf[0]))
+	return it.key
 }
 
 func MapsIterElem(it *MapsIter) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&it.buf[1]))
+	return it.elem
 }
 
 func MapsIterInit(t unsafe.Pointer, m unsafe.Pointer, it *MapsIter) {

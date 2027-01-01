@@ -38,16 +38,23 @@ func init() {
 // MapsIter is a stack-allocatable buffer matching runtime.hiter (noswissmap).
 // runtime asserts: sizeof(hiter) == 8 + 12*PtrSize = 104 on 64-bit.
 // hiter.key at offset 0, hiter.elem at offset 8.
+//
+// The pointer fields must be typed as pointers: once the caller's last use of
+// the map is behind it, the iterator alone keeps the map and its buckets
+// reachable.
 type MapsIter struct {
-	buf [14]uintptr // 112 bytes >= 104
+	key  unsafe.Pointer
+	elem unsafe.Pointer
+	ptrs [6]unsafe.Pointer // t, h, buckets, bptr, overflow, oldoverflow
+	rest [6]uintptr        // 112 bytes in all >= 104
 }
 
 func MapsIterKey(it *MapsIter) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&it.buf[0]))
+	return it.key
 }
 
 func MapsIterElem(it *MapsIter) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&it.buf[1]))
+	return it.elem
 }
 
 // MapsIterInit initializes the iterator and advances to the first entry.
