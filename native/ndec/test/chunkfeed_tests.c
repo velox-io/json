@@ -256,6 +256,69 @@ Test(chunkfeed_crosschunk, keywords) {
   }
 }
 
+/* A keyword crossing a feed boundary at every offset gives the whole-input
+ * verdict and trace, both when a delimiter ends it and when junk does. The
+ * scanner needs 64 bytes before it walks a non-final buffer. */
+Test(chunkfeed_crosschunk, keyword_every_split) {
+  static const char *values[] = {"true", "false", "null", "truex", "falsey", "nullV", "null\"a\"", "tru"};
+  static const char *forms[]  = {"[0,%s%s,1,2]", "[%s%s]", "{\"a\":%s%s,\"b\":[false,true]}", "%s%s"};
+  char json[512];
+  char pad[160];
+  for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+      for (int ws = 0; ws <= 70; ws += 7) {
+        memset(pad, ' ', (size_t)ws);
+        pad[ws] = '\0';
+        int n   = snprintf(json, sizeof(json), "%130s", "");
+        snprintf(json + n, sizeof(json) - (size_t)n, forms[f], values[v], pad);
+        Trace whole              = {0};
+        NdecChunkFeedStatus want = feed_all(json, &whole);
+        cr_expect_eq(want == NDEC_CHUNKFEED_DONE, v < 3, "verdict of %s", json);
+        for (size_t cs = 1; cs <= strlen(json); cs++) {
+          Trace t = {0};
+          cr_expect_eq(feed_chunked(json, cs, &t), want, "chunk %zu of %s", cs, json);
+          if (want == NDEC_CHUNKFEED_DONE) cr_expect_str_eq(t.buf, whole.buf, "chunk %zu of %s", cs, json);
+        }
+      }
+    }
+  }
+}
+
+/* The same with one split at every offset and the keyword at every offset of a
+ * 64 byte block, so the block may end right after it while the feed goes on. */
+Test(chunkfeed_crosschunk, keyword_every_block_offset) {
+  static const char *values[] = {"true", "false", "null", "truex", "falsey", "nullV"};
+  static const char *forms[]  = {"%*s[0,%s,1,2]", "%*s[%s,1]", "%*s{\"a\":%s,\"b\":2}", "%*s%s"};
+  char json[256];
+  uint8_t buf[256];
+  for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+      for (int lead = 0; lead <= 64; lead++) {
+        size_t len  = (size_t)snprintf(json, sizeof(json), forms[f], lead, "", values[v]);
+        Trace whole = {0};
+        cr_assert_eq(feed_all(json, &whole) == NDEC_CHUNKFEED_DONE, v < 3, "verdict of %s", json);
+        for (size_t cut = 1; cut < len; cut++) {
+          Trace t = {0};
+          NdecSaxContext ctx;
+          NdecChunkFeed s;
+          ndec_sax_ctx_init(&ctx, &trace_reactor, &t);
+          ndec_chunkfeed_init(&s, &ctx);
+          const uint8_t *tail;
+          size_t tail_len;
+          NdecChunkFeedStatus st = ndec_chunkfeed_push(&s, (const uint8_t *)json, cut, 0, &tail, &tail_len);
+          if (st == NDEC_CHUNKFEED_NEED_MORE) {
+            memcpy(buf, tail, tail_len);
+            memcpy(buf + tail_len, json + cut, len - cut);
+            st = ndec_chunkfeed_push(&s, buf, tail_len + len - cut, 1, NULL, NULL);
+          }
+          cr_expect_eq(st == NDEC_CHUNKFEED_DONE, v < 3, "cut %zu of %s", cut, json);
+          if (v < 3) cr_expect_str_eq(t.buf, whole.buf, "cut %zu of %s", cut, json);
+        }
+      }
+    }
+  }
+}
+
 /* §7.4  boundary: split falls right after a token */
 
 Test(chunkfeed_boundary, split_after_object_brace) {

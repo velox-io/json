@@ -1,0 +1,70 @@
+# UndefinedBehaviorSanitizer sites already triaged, for ubsan_check.py.
+#
+# Format: path | message prefix | source line, then an indented verdict.
+# Matching is by source text, so an edit to a listed line needs a new verdict,
+# and a site that is not listed fails `make test-ubsan`.
+
+impl/ndec/core/extract.h | passing zero to __builtin_ctz() | EMIT4_INDEXES(p, bits, base, 0);
+  Harmless in the shipped blobs, undefined in C. A chunk with fewer than four
+  bits left still stores four slots. The extra slots lie past the returned
+  count and inside the len + 24 slots the caller reserves, and the next chunk
+  or the three end sentinels overwrite the ones a reader may touch. Only the
+  stored value is undefined, never an address or a branch. The amd64 blob
+  contains tzcnt and no bsf; for aarch64 clang defines ctz(0) as 64.
+impl/ndec/core/extract.h | passing zero to __builtin_ctz() | EMIT4_INDEXES(p, bits, base, 4);
+  As above.
+impl/ndec/core/extract.h | passing zero to __builtin_ctz() | EMIT4_INDEXES(p, bits, base, 8);
+  As above.
+impl/ndec/core/extract.h | passing zero to __builtin_ctz() | EMIT4_INDEXES(p, bits, base, 12);
+  As above.
+impl/ndec/core/extract.h | passing zero to __builtin_ctz() | EMIT4_INDEXES(p, bits, base, 16);
+  As above.
+impl/ndec/core/extract.h | passing zero to __builtin_ctz() | EMIT4_INDEXES(p, bits, base, 20);
+  As above.
+
+impl/ndec/core/chunk.h | passing zero to __builtin_ctz() | uint32_t idx = (uint32_t)__builtin_ctzll(v);
+  aarch64 only; amd64 takes the inline tzcnt. The code relies on the result 64
+  for an empty bitmap. clang emits llvm.cttz with is_zero_poison = false for
+  aarch64, so the result is defined there, but by the compiler, not by C.
+
+impl/ndec/core/sax.h | applying non-zero offset | const uint8_t *cur_pos   = ctx->cur_pos - 1;
+  Harmless. A fresh context has cur_pos NULL, and NULL - 1 is never read: the
+  first NEXT_STRUCTURAL replaces it, and an exit before that stores back
+  cur_pos + 1, which is NULL again.
+
+impl/ndec/core/sax.h | shift exponent | uint64_t bs_bits   = state->last_backslash & ~(((uint64_t)1 << open_offset) - 1);
+  A REAL DEFECT, not fixed yet. An object key after a comma passes the comma
+  as rollback_pos, and PARSE_STRING_SPAN derives open_offset from it. When the
+  comma is in an earlier 64-byte chunk, the offset is negative and wraps, the
+  hardware masks the shift to 6 bits, and backslashes in the key are lost.
+  has_escape is then 0, so Compact and Indent accept a key with an invalid
+  escape: {"": and 58 spaces, then 0,"\x":0}. No memory access depends on it.
+  Remove this entry with the fix.
+
+# lookup.h declares the table tier's slots as slots[1], the old spelling of a
+# flexible array member. -fstrict-flex-arrays=3, which only the test builds
+# pass, takes the 1 literally. The storage really holds cap slots:
+# ndec_lookup_init rejects storage smaller than table_size_for, which counts
+# cap of them. Declaring slots[] would remove all of these entries.
+../vlib/impl/vlib/lookup.c | index | fb->slots[i].key_off  = 0;
+  Harmless: the loop bound is i < cap.
+../vlib/impl/vlib/lookup.c | index | fb->slots[i].key_len  = 0;
+  Harmless: same loop, i < cap.
+../vlib/impl/vlib/lookup.c | index | fb->slots[i].value_p1 = 0;
+  Harmless: same loop, i < cap.
+../vlib/impl/vlib/lookup.c | index | while (fb->slots[pos].value_p1 != 0)
+  Harmless: pos is a hash masked with cap - 1, so it is below cap. cap >= 2n, so a free slot ends the probe.
+../vlib/impl/vlib/lookup.c | index | fb->slots[pos].key_off  = (uint32_t)(fb->key_data_off + write_offset);
+  Harmless: pos is a hash masked with cap - 1, so it is below cap.
+../vlib/impl/vlib/lookup.c | index | fb->slots[pos].key_len  = (uint16_t)L;
+  Harmless: pos is a hash masked with cap - 1, so it is below cap.
+../vlib/impl/vlib/lookup.c | index | fb->slots[pos].value_p1 = (uint16_t)(i + 1);
+  Harmless: pos is a hash masked with cap - 1, so it is below cap.
+../vlib/impl/vlib/lookup.h | index | if (fb->slots[pos].value_p1 == 0) return -1;
+  Harmless: pos is a hash masked with cap - 1, so it is below cap. A free slot always exists and ends the probe.
+../vlib/impl/vlib/lookup.h | index | if (fb->slots[pos].key_len == len) {
+  Harmless: pos is a hash masked with cap - 1, so it is below cap.
+../vlib/impl/vlib/lookup.h | index | const char *stored = (const char *)fb + fb->slots[pos].key_off;
+  Harmless: pos is a hash masked with cap - 1, so it is below cap.
+../vlib/impl/vlib/lookup.h | index | if (__builtin_memcmp(stored, p, len) == 0) return (int)fb->slots[pos].value_p1 - 1;
+  Harmless: pos is a hash masked with cap - 1, so it is below cap.

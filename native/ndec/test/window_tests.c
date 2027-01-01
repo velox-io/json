@@ -373,6 +373,17 @@ Test(window_tail, unterminated_scalar_relocates) {
   w = scan_win((const uint8_t *)"[12\\\"", 5, 0, 0);
   cr_assert_eq(w.status, NDEC_WINDOW_INCOMPLETE);
   cr_assert_eq(w.tail_start, 1);
+
+  /* The token's first byte may be the backslash. */
+  w = scan_win((const uint8_t *)"[\\\"", 3, 0, 0);
+  cr_assert_eq(w.status, NDEC_WINDOW_INCOMPLETE);
+  cr_assert_eq(w.tail_start, 1);
+  w = scan_win((const uint8_t *)"[\\\\\"", 4, 0, 0); /* a real quote: an open string */
+  cr_assert_eq(w.status, NDEC_WINDOW_INCOMPLETE);
+  cr_assert_eq(w.tail_start, 3);
+  w = scan_win((const uint8_t *)"[\\\"]", 4, 0, 0);
+  cr_assert_eq(w.tail_start, 4);
+  cr_assert_eq(w.n_idx, 3);
 }
 
 Test(window_status, scanner_never_claims_root_completion) {

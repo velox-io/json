@@ -112,6 +112,24 @@ fuzz-concurrent:
 	@$(foreach t,$(FUZZ_TARGETS),go test -fuzz=$(t) -parallel=$(FUZZ_PARALLEL) -fuzztime=$(FUZZ_TIME) . &) wait
 	@echo "All fuzz tests completed"
 
+# Differential fuzzing of the native engine, the Go engine, and encoding/json
+# (decode/bind/fuzz_enginediff_test.go). The encoding/json leg needs go1.27.
+# VJ_FUZZ_SKIP_KNOWN=1 steps over the defects TestFuzzFinding* pins; set it
+# empty to stop at them.
+FUZZ_DIFF_TARGETS := FuzzEngineDiff FuzzEngineDiffPrefilled FuzzEngineDiffGenerated \
+                     FuzzEngineDiffStream FuzzEngineDiffReuse FuzzEncodeRoundtripDiff
+VJ_FUZZ_SKIP_KNOWN ?= 1
+
+fuzz-enginediff:
+	@for t in $(FUZZ_DIFF_TARGETS); do \
+		VJ_FUZZ_SKIP_KNOWN=$(VJ_FUZZ_SKIP_KNOWN) go test -tags vj_enginediff -run='^$$' -fuzz="^$$t$$" \
+			-parallel=$(FUZZ_PARALLEL) -fuzztime=$(FUZZ_TIME) ./decode/bind || exit 1; \
+	done
+
+# Reproduces the pinned defects; it fails until all of them are fixed.
+fuzz-findings:
+	VJ_FUZZ_FINDINGS=1 go test -count=1 -tags vj_enginediff -run='^TestFuzzFinding' ./decode/bind
+
 # Detect host platform
 _HOST_OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 _HOST_ARCH := $(shell uname -m)

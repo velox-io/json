@@ -96,7 +96,7 @@ typedef struct FxTree {
     uint8_t bytes[FX_BLOB_BYTES];
   } blobs[FX_BLOBS];
   int n_blobs;
-  uint8_t lookup_scratch[FX_SCRATCH];
+  uint64_t lookup_scratch[FX_SCRATCH / 8]; /* vlib overlays a workspace with size_t members */
 
   /* Singleton type indices, fixed by fx_init. */
   uint16_t t_any, t_iface, t_value;
@@ -107,6 +107,7 @@ typedef struct FxTree {
 
   int needs_tape; /* any Value output or poly field: tape arena required */
   int has_value;  /* any Value type: value_doc required */
+  uint32_t key_memo_len; /* 0 until fx_key_memo lays out the rows */
 } FxTree;
 
 static uint32_t fx_kind_size(uint8_t kind) {
@@ -434,6 +435,18 @@ static void fx_reserve_unknown(FxTree *t, uint16_t host, int fld) {
  * reaches any/Value/deferred kinds, consumed by map-value staging. */
 static void fx_flag(FxTree *t, uint16_t type_idx, uint8_t flag) {
   t->types[type_idx].flags |= flag;
+}
+
+/* Lay out the key transition memo rows as vbind's attachKeyMemoRows does. Byte
+ * 0 marks a struct without a row. Call after the last fx_struct_done. */
+static void fx_key_memo(FxTree *t) {
+  uint32_t n = 1;
+  for (int i = 0; i < t->n_types; i++) {
+    if (t->types[i].kind != BIND_KIND_STRUCT) continue;
+    t->meta[i].u.strct.key_memo = (uint16_t)n;
+    n += t->types[i].u.strct.field_count + 1;
+  }
+  t->key_memo_len = n;
 }
 
 static void fx_init(FxTree *t) {

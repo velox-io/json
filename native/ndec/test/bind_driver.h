@@ -37,11 +37,25 @@
 
 #define HX_MACHINE_SIZE 16384
 #define HX_ATOF_SIZE    2688
-#define HX_RETAIN_MAX   2048
-#define HX_YIELD_MAX    1024
-#define HX_MAP_MAX      256
-#define HX_REC_MAX      256
-#define HX_ALIAS_MAX    16
+/* Harness table sizes. A driver that feeds longer documents may raise them. */
+#ifndef HX_RETAIN_MAX
+#define HX_RETAIN_MAX 2048
+#endif
+#ifndef HX_YIELD_MAX
+#define HX_YIELD_MAX 1024
+#endif
+#ifndef HX_MAP_MAX
+#define HX_MAP_MAX 256
+#endif
+#ifndef HX_REC_MAX
+#define HX_REC_MAX 256
+#endif
+#ifndef HX_ALIAS_MAX
+#define HX_ALIAS_MAX 16
+#endif
+#ifndef HX_REGION_MAX
+#define HX_REGION_MAX 128
+#endif
 
 _Static_assert(sizeof(atof_ctx) <= HX_ATOF_SIZE, "atof_ctx exceeds HX_ATOF_SIZE; bump it with NDEC_ATOF_SIZE");
 
@@ -117,6 +131,10 @@ typedef struct HxOpts {
   uint32_t deferred_cap; /* bytes; 0 selects 384; small values force FLUSH_UNMARSHAL */
   uint32_t tape_guess;   /* initial tape arena words; 0 presizes to the ceiling so
                           * BIND_YIELD_TAPE_ARENA never fires */
+  uint32_t tape_tight;   /* size the tape as syncTapeDrive does: the bound the scan
+                          * reports, clamped to Go's ceiling, and not a word more */
+  uint32_t disc_headroom; /* room for the second copy phase 2 makes of an inline
+                           * host's discriminator, on top of Go's string bound */
 } HxOpts;
 
 typedef struct HxDriver {
@@ -124,6 +142,8 @@ typedef struct HxDriver {
   HxOpts opts;
   NdecBindMachine *m;
   uint8_t *atof;
+  uint8_t *key_memo; /* NULL unless the tree has memo rows (fx_key_memo) */
+  int no_split_tape; /* tape_tight only: the run's root reaches no dual-view host */
   BindSlotClass slots[FX_MAX_SLOTS];
 
   /* Per-run buffers; every allocation joins retained and is freed at destroy,
@@ -290,6 +310,7 @@ static void hx_init(HxDriver *d, FxTree *fx, HxOpts opts) {
   FX_CHECK(sizeof(NdecBindMachine) <= HX_MACHINE_SIZE);
   d->m    = (NdecBindMachine *)hx_alloc(d, HX_MACHINE_SIZE);
   d->atof = hx_alloc(d, HX_ATOF_SIZE);
+  if (fx->key_memo_len) d->key_memo = hx_alloc(d, fx->key_memo_len);
 
   memcpy(d->slots, fx->slots, sizeof(BindSlotClass) * (size_t)fx->n_slots);
   for (int i = 0; i < fx->n_slots; i++) hx_install_block(d, (uint32_t)i, d->opts.init_batch);
@@ -328,7 +349,7 @@ static void hx_drain_records(HxDriver *d) {
 
     const uint8_t *span;
     uint32_t blen;
-    if (r->kind == BIND_KIND_TEXT_UNMARSHALER) {
+    if (r->backing == BIND_RECORD_BACKING_STRARENA) {
       span = m->b.alloc.str_arena + r->arg0;
       blen = r->arg1;
     } else if (r->backing == BIND_RECORD_BACKING_SOURCE) {
@@ -371,11 +392,11 @@ static void hx_drain_maps(HxDriver *d) {
   uint32_t used = m->b.alloc.map_buf_used;
   if (used == 0) return;
 
-  uint32_t offs[128];
+  uint32_t offs[HX_REGION_MAX];
   int n_off = 0;
   for (uint32_t off = 0; off < used;) {
     BindMapRegionHeader *r = (BindMapRegionHeader *)(buf + off);
-    FX_CHECK(n_off < 128);
+    FX_CHECK(n_off < HX_REGION_MAX);
     offs[n_off++] = off;
     off += BIND_MAP_REGION_HEADER_SIZE + BIND_MAP_REGION_SLOTS * r->stride;
   }
@@ -397,7 +418,7 @@ static void hx_drain_maps(HxDriver *d) {
 
   int32_t depth = m->c.depth;
   int32_t max_live = depth > 0 ? depth : -1;
-  uint8_t live[128] = {0};
+  uint8_t live[HX_REGION_MAX] = {0};
   for (int32_t dd = 0; dd <= max_live; dd++) {
     BindFrame *f = &m->c.frames[dd];
     if (f->kind != BIND_KIND_MAP || f->u.map_region == NULL) continue;
@@ -409,9 +430,9 @@ static void hx_drain_maps(HxDriver *d) {
     }
   }
 
-  HxInprogMove moves[128];
+  HxInprogMove moves[HX_REGION_MAX];
   int n_moves = 0;
-  HxRegionMove rmoves[128];
+  HxRegionMove rmoves[HX_REGION_MAX];
   int n_rmoves = 0;
   uint32_t write_pos = 0;
   for (int i = 0; i < n_off; i++) {
@@ -428,7 +449,7 @@ static void hx_drain_maps(HxDriver *d) {
       uint8_t *new_e = (uint8_t *)new_r + BIND_MAP_REGION_HEADER_SIZE;
       if (old_e != new_e) {
         memmove(new_e, old_e, stride);
-        FX_CHECK(n_moves < 128);
+        FX_CHECK(n_moves < HX_REGION_MAX);
         moves[n_moves].old_e = old_e;
         moves[n_moves].new_e = new_e;
         moves[n_moves].stride = stride;
@@ -439,7 +460,7 @@ static void hx_drain_maps(HxDriver *d) {
       new_r->next_entry_off = 0;
     }
     new_r->entry_count = 0;
-    FX_CHECK(n_rmoves < 128);
+    FX_CHECK(n_rmoves < HX_REGION_MAX);
     rmoves[n_rmoves].old_off = offs[i];
     rmoves[n_rmoves].new_off = new_off;
     n_rmoves++;
@@ -544,6 +565,17 @@ static void hx_serve_tape_bind_value(HxDriver *d) {
   memcpy(slot, &v, sizeof(v));
 }
 
+/* Port of Allocator.PinMap: the live map takes the next cell of its class. */
+static void hx_serve_map_pin(HxDriver *d) {
+  NdecBindMachine *m = d->m;
+  uint32_t ci        = m->b.yield.arg0;
+  FX_CHECK(ci < (uint32_t)d->fx->n_slots);
+  BindSlotClass *sc = &d->slots[ci];
+  if (sc->offset >= sc->limit) hx_install_block(d, ci, d->opts.slot_batch);
+  *(void **)(sc->block + sc->offset) = *(void **)m->b.yield.target;
+  sc->offset += sc->elem_size;
+}
+
 static void hx_trace_yield(HxDriver *d) {
   NdecBindMachine *m = d->m;
   FX_CHECK(d->n_yields < HX_YIELD_MAX);
@@ -611,47 +643,59 @@ static void hx_reset_run(HxDriver *d) {
   }
 }
 
-/* The unified loop: run the contiguous engine and service each yield exactly
- * as serveYield does. Returns 0 on success, 1 on a machine error yield. */
+/* Service one request that needs no input, exactly as serveYield does. */
+static void hx_serve_yield(HxDriver *d) {
+  NdecBindMachine *m = d->m;
+  switch (m->b.yield.pending_action) {
+  case BIND_YIELD_BLOCK_FULL:
+    FX_CHECK(m->b.yield.arg0 < (uint32_t)d->fx->n_slots);
+    hx_install_block(d, m->b.yield.arg0, d->opts.slot_batch);
+    break;
+  case BIND_YIELD_SLICE_GROW:
+    hx_serve_slice_grow(d);
+    break;
+  case BIND_YIELD_TAPE_ARENA:
+    hx_serve_tape_arena(d);
+    break;
+  case BIND_YIELD_FLUSH_MAP:
+    if (m->b.alloc.deferred_drain_used) hx_drain_records(d);
+    hx_drain_maps(d);
+    break;
+  case BIND_YIELD_FLUSH_UNMARSHAL:
+    hx_drain_records(d);
+    break;
+  case BIND_YIELD_TAPE_BIND_VALUE:
+    hx_serve_tape_bind_value(d);
+    break;
+  case BIND_YIELD_MAP_PIN:
+    hx_serve_map_pin(d);
+    break;
+  default:
+    /* BIND_YIELD_INPUT is unreachable in the contiguous engine; RecBatch
+     * yields are unreachable because every fixture slot is BUMP mode. */
+    FX_CHECK(!"unexpected yield action");
+    break;
+  }
+}
+
+static int hx_fail(HxDriver *d) {
+  NdecBindMachine *m = d->m;
+  d->err             = (int)m->b.yield.arg0;
+  d->err_arg1        = m->b.yield.arg1;
+  d->err_pos         = m->b.yield.first_error_pos;
+  return 1;
+}
+
+/* The unified loop: run the contiguous engine and service each yield. Returns
+ * 0 on success, 1 on a machine error yield. */
 static int hx_drive(HxDriver *d) {
   NdecBindMachine *m = d->m;
   for (;;) {
     ndec_bind_parse((void *)m);
     hx_trace_yield(d);
-    switch (m->b.yield.pending_action) {
-    case BIND_YIELD_NONE:
-      return hx_finish(d);
-    case BIND_YIELD_ERROR:
-      d->err = (int)m->b.yield.arg0;
-      d->err_arg1 = m->b.yield.arg1;
-      d->err_pos = m->b.yield.first_error_pos;
-      return 1;
-    case BIND_YIELD_BLOCK_FULL:
-      FX_CHECK(m->b.yield.arg0 < (uint32_t)d->fx->n_slots);
-      hx_install_block(d, m->b.yield.arg0, d->opts.slot_batch);
-      break;
-    case BIND_YIELD_SLICE_GROW:
-      hx_serve_slice_grow(d);
-      break;
-    case BIND_YIELD_TAPE_ARENA:
-      hx_serve_tape_arena(d);
-      break;
-    case BIND_YIELD_FLUSH_MAP:
-      if (m->b.alloc.deferred_drain_used) hx_drain_records(d);
-      hx_drain_maps(d);
-      break;
-    case BIND_YIELD_FLUSH_UNMARSHAL:
-      hx_drain_records(d);
-      break;
-    case BIND_YIELD_TAPE_BIND_VALUE:
-      hx_serve_tape_bind_value(d);
-      break;
-    default:
-      /* BIND_YIELD_INPUT is unreachable in the contiguous engine; RecBatch
-       * yields are unreachable because every fixture slot is BUMP mode. */
-      FX_CHECK(!"unexpected yield action");
-      break;
-    }
+    if (m->b.yield.pending_action == BIND_YIELD_NONE) return hx_finish(d);
+    if (m->b.yield.pending_action == BIND_YIELD_ERROR) return hx_fail(d);
+    hx_serve_yield(d);
   }
 }
 
@@ -661,6 +705,7 @@ static void hx_seed_ctx(HxDriver *d) {
   NdecBindMachine *m = d->m;
   memset(m, 0, sizeof(*m));
   m->c.atof = (atof_ctx *)d->atof;
+  m->key_memo = d->key_memo;
   m->b.ctx.types = fx->types;
   m->b.ctx.type_meta = fx->meta;
   m->b.ctx.any_type_idx = fx->t_any;
@@ -698,8 +743,8 @@ static int hx_run_json(HxDriver *d, const char *json, size_t len, uint16_t root_
   m->b.alloc.structural = d->structural;
   m->b.alloc.structural_cap = d->structural_cap;
 
-  d->str_arena = hx_alloc(d, len + 64);
-  d->str_cap = len + 64;
+  d->str_cap   = len + 64 + (d->opts.disc_headroom ? len : 0);
+  d->str_arena = hx_alloc(d, d->str_cap);
   m->b.alloc.str_arena = d->str_arena;
   m->b.alloc.str_arena_cap = d->str_cap;
   m->b.alloc.str_gen_start = 0;
@@ -713,6 +758,12 @@ static int hx_run_json(HxDriver *d, const char *json, size_t len, uint16_t root_
     uint32_t ceiling = 2 * (uint32_t)len + 8;
     m->b.alloc.tape_need = ceiling;
     size_t words = d->opts.tape_guess ? d->opts.tape_guess : ceiling;
+    if (d->opts.tape_tight) {
+      ceiling              = (d->no_split_tape ? 1 : 2) * (uint32_t)len + 3;
+      m->b.alloc.tape_need = ceiling;
+      words                = 1;
+      if (d->no_split_tape) m->b.ctx.opt_flags &= ~(uint32_t)BIND_OPT_TAPE_DUAL;
+    }
     d->tape_arena = hx_alloc(d, words * 8);
     d->tape_cap = words;
     m->b.alloc.tape_arena = d->tape_arena;
@@ -751,9 +802,10 @@ static int hx_run_tape(HxDriver *d, const HxDriver *src_drv, const HxValue *src,
   m->b.ctx.root_view_mode = (uint32_t)src->mode;
 
   /* Owned copy of the published string prefix; append room covers quoted and
-   * discriminator copies the tape walk may add. */
+   * discriminator copies the tape walk may add. Go sums len + 1 over the
+   * strings, which the source length bounds. */
   uint32_t published = src_drv->published_str;
-  size_t append = 4 * (size_t)src->end + 256;
+  size_t append      = src_drv->src_len;
   d->str_arena = hx_alloc(d, published + append + 64);
   d->str_cap = published + append + 64;
   memcpy(d->str_arena, sd->str_arena, published);
@@ -767,7 +819,8 @@ static int hx_run_tape(HxDriver *d, const HxDriver *src_drv, const HxValue *src,
   m->cursor.tape = sd->tape + src->base + src->tidx;
   m->cursor_end.tape = sd->tape + src->base + src->end;
 
-  size_t words = 2 * (size_t)src->end + 64;
+  /* unmarshalValue's bound for a tree with an unbounded number of dual views. */
+  size_t words = (5 * (size_t)src->end + 1) / 2;
   d->tape_arena = hx_alloc(d, words * 8);
   d->tape_cap = words;
   m->b.alloc.tape_arena = d->tape_arena;

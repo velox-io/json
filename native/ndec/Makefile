@@ -76,6 +76,92 @@ BIND_EXTRA_SRC = ../util/log.c ../vlib/impl/vlib/lookup.c
 $(BUILD)/bind_tests: test/bind_tests.c $(BIND_DRIVER_DEPS) $(TEST_DEPS) $(BIND_EXTRA_SRC) | $(BUILD)
 	$(CC) $(BIND_TEST_CFLAGS) -o $@ test/bind_tests.c $(BIND_EXTRA_SRC) $(CRITERION_LDFLAGS)
 
+# The same six suites on the in-tree runner, no Criterion needed. Memory
+# errors and any sanitizer report outside UBSan's undefined group are fatal.
+#   make test-asan                 AddressSanitizer
+#   make test-ubsan                UBSan; fails on a site missing from
+#                                  test/ubsan_known.txt
+#   make test-san SAN=...          one configuration by hand; SAN= for none
+SAN         ?= address
+SAN_ARCH    ?= -march=native
+SAN_RECOVER ?=
+SAN_DIR      = $(BUILD)/san-$(or $(SAN),none)
+SAN_CFLAGS   = -g -O1 -fno-omit-frame-pointer $(SAN_ARCH) -Itest/minicriterion $(INCLUDES) \
+	-I abi -I ../vlib/impl -I .. -Wno-gnu-folding-constant -fstrict-flex-arrays=3 \
+	$(if $(SAN),-fsanitize=$(SAN)) $(if $(SAN_RECOVER),,-fno-sanitize-recover=all) $(SAN_EXTRA)
+SAN_SUITES   = atof sax chunkfeed dom window bind
+
+.PHONY: test-san test-asan test-ubsan
+test-san:
+	@mkdir -p $(SAN_DIR)
+	@set -e; for s in $(SAN_SUITES); do \
+		extra=""; \
+		case $$s in \
+		sax) extra="$(ZLIB_CFLAGS) $(ZLIB_LDFLAGS)" ;; \
+		bind) extra="-DVJ_DEBUG $(BIND_EXTRA_SRC)" ;; \
+		esac; \
+		$(CC) $(SAN_CFLAGS) -o $(SAN_DIR)/$${s}_tests test/$${s}_tests.c $$extra; \
+	done
+	$(CC) $(SAN_CFLAGS) -o $(SAN_DIR)/lookup_tests ../vlib/impl/vlib/lookup_test.c ../vlib/impl/vlib/lookup.c
+	$(CC) $(SAN_CFLAGS) -I ../encvm/impl -o $(SAN_DIR)/ftoa_tests ../encvm/impl/test_ftoa.c
+	@rc=0; for s in $(SAN_SUITES); do $(SAN_DIR)/$${s}_tests $(FILTER) || rc=1; done; \
+	for s in lookup ftoa; do $(SAN_DIR)/$${s}_tests > $(SAN_DIR)/$$s.out 2>&1 || rc=1; tail -1 $(SAN_DIR)/$$s.out; done; exit $$rc
+
+test-asan:
+	$(MAKE) test-san SAN=address
+
+test-ubsan:
+	@mkdir -p $(BUILD)/san-undefined
+	@$(MAKE) test-san SAN=undefined SAN_RECOVER=1 > $(BUILD)/san-undefined/log 2>&1; rc=$$?; \
+	cat $(BUILD)/san-undefined/*.out >> $(BUILD)/san-undefined/log; \
+	grep -aE "tested|passed|error:" $(BUILD)/san-undefined/log | grep -v "runtime error"; \
+	test $$rc = 0
+	python3 test/ubsan_check.py test/ubsan_known.txt $(BUILD)/san-undefined/log
+
+# libFuzzer hosts under AddressSanitizer. Needs clang with its fuzzer runtime,
+# which Apple's clang lacks. Corpora and reproducers stay in $(BUILD)/fuzz.
+#   make fuzz-native FUZZ_SECONDS=600
+#   make fuzz-build FUZZ_CFLAGS=-DFZ_CHECK_HAS_ESCAPE=1   known has_escape defect
+#   make fuzz-build FUZZ_CFLAGS=-DFZ_CHECK_LITERAL_END=1  known nullx defect
+#   make fuzz-build FUZZ_CFLAGS=-DFZ_CHECK_VALID_DEPTH=1  known validator stack write
+#   make fuzz-build FUZZ_CFLAGS=-DFZ_DISC_HEADROOM=0      known arena overrun
+# A memory error ends a run. A logic mismatch is counted, saved under
+# $(BUILD)/fuzz/mismatch-HOST, and fails the target after the full time.
+# Inputs that once failed are in test/fuzz_regress and seed every run.
+FUZZ_SECONDS ?= 60
+FUZZ_HOSTS   ?= window bind
+FUZZ_ARCH    ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mbmi -msse4.2 -mpclmul,-march=native)
+FUZZ_FLAGS    = -g -O1 -fno-omit-frame-pointer $(FUZZ_ARCH) $(INCLUDES) -I abi -I ../vlib/impl -I .. \
+	-Wno-gnu-folding-constant -fstrict-flex-arrays=3 -fsanitize=fuzzer,address,array-bounds \
+	-fno-sanitize-recover=all $(FUZZ_CFLAGS)
+FUZZ_LEN_window = 4096
+FUZZ_LEN_bind   = 1024
+
+.PHONY: fuzz-build fuzz-seeds fuzz-native
+fuzz-build:
+	@mkdir -p $(BUILD)/fuzz
+	$(CC) $(FUZZ_FLAGS) -o $(BUILD)/fuzz/window test/fuzz_window.c
+	$(CC) $(FUZZ_FLAGS) -o $(BUILD)/fuzz/bind test/fuzz_bind.c ../vlib/impl/vlib/lookup.c
+
+fuzz-seeds:
+	python3 test/fuzz_seeds.py $(REPO_ROOT) $(FUZZ_LEN_window) $(BUILD)/fuzz/seeds-window
+	python3 test/fuzz_seeds.py $(REPO_ROOT) $(FUZZ_LEN_bind) $(BUILD)/fuzz/seeds-bind
+
+fuzz-native: fuzz-build fuzz-seeds $(addprefix fuzz-run-,$(FUZZ_HOSTS))
+
+fuzz-run-%:
+	@mkdir -p $(BUILD)/fuzz/corpus-$* $(BUILD)/fuzz/crash-$* $(BUILD)/fuzz/mismatch-$*
+	FUZZ_MISMATCH_DIR=$(abspath $(BUILD))/fuzz/mismatch-$* $(BUILD)/fuzz/$* -max_total_time=$(FUZZ_SECONDS) -timeout=10 -rss_limit_mb=3000 -max_len=$(FUZZ_LEN_$*) \
+		-dict=test/fuzz.dict -print_final_stats=1 -artifact_prefix=$(BUILD)/fuzz/crash-$*/ \
+		$(BUILD)/fuzz/corpus-$* $(BUILD)/fuzz/seeds-$* $(wildcard test/fuzz_regress/$*)
+	@set -- $$(ls $(BUILD)/fuzz/mismatch-$*); test $$# = 0 || { echo "logic mismatches: $$*"; exit 1; }
+
+# The shipped blobs over buffers that end at an inaccessible page. The host
+# decides which blob runs.
+.PHONY: guard-page
+guard-page:
+	cd $(REPO_ROOT) && go test ./tests/guardpage -count=1 -parallel 4 -v
+
 # Standalone driver for single-step debugging: run one named fixture against
 # JSON on stdin and dump the yield trace, tape, and bound results.
 bind-debug: $(BUILD)/bind_debug
@@ -173,13 +259,13 @@ SUPPORTED_PLATFORMS := linux/amd64 linux/arm64
 # the depths stackdepth measures on the linux prelink dylib are exactly what
 # every consumer executes.
 #
-# The two bind entries run below a stackReserve prologue (ndec.go calls it
-# before the trampoline): a splitting frame whose check verifies headroom for
-# its whole extent, on top of the standard nosplit budget every NOSPLIT
-# trampoline already relies on. Their chain budget is the sum. The reserve
-# sizes live in trampoline_*.s (amd64 $512, arm64 $256) and must stay in
-# sync with the values below.
-STACK_RESERVE_amd64 := 512
+# The bind and formatter entries run below a stackReserve prologue (ndec.go
+# calls it before the trampoline): a splitting frame whose check verifies
+# headroom for its whole extent, on top of the standard nosplit budget every
+# NOSPLIT trampoline already relies on. Their chain budget is the sum. The
+# reserve sizes live in trampoline_*.s (amd64 $384, arm64 $256) and must stay
+# in sync with the values below. Windows reserves $512 for its bridge frame.
+STACK_RESERVE_amd64 := 384
 STACK_RESERVE_arm64 := 256
 STACK_RESERVE_BUDGET := $(shell echo $$(( $(STACK_BUDGET) + $(STACK_RESERVE_$(TARGET_ARCH)) )))
 STACK_CHECK_BUDGETS := \
@@ -188,7 +274,7 @@ STACK_CHECK_BUDGETS := \
 	ndec_bind_parse=$(STACK_RESERVE_BUDGET) \
 	ndec_bind_parse_stream=$(STACK_RESERVE_BUDGET) \
 	ndec_window_scan=$(STACK_BUDGET) \
-	ndec_fmt_parse=$(STACK_BUDGET) \
+	ndec_fmt_parse=$(STACK_RESERVE_BUDGET) \
 	ndec_valid=$(STACK_BUDGET)
 
 # SYSO_ARCH_ONLY -> artifact is ndec_${arch}.elf, and the prelink intermediate
@@ -220,6 +306,25 @@ stack-check:
 
 # Single mode; kept for symmetric interface with encvm.
 stack-check-all: stack-check
+
+# Worst-case native stack of the committed blobs, both architectures, against
+# what Go guarantees at the entry (test/stackaudit.py). Needs llvm-objdump and
+# no build. Unlike stack-check it follows SP through every path.
+#
+# The amd64 formatter needs more than the plain 800 bytes. It gets 936 because
+# its only caller, reformat in vj_fmt.go, first calls sync.(*Pool).Get, a small
+# splitting frame, at the same SP. Removing that call removes the guarantee.
+LLVM_OBJDUMP ?= llvm-objdump
+STACK_AUDIT   = python3 test/stackaudit.py --objdump $(LLVM_OBJDUMP) $(if $(VERBOSE_AUDIT),-v)
+
+.PHONY: stack-audit
+stack-audit:
+	$(STACK_AUDIT) ndec_amd64.elf ndec_dom_parse_counted=800 ndec_dom_build=800 ndec_bind_parse=1200 \
+		ndec_bind_parse_stream=1200 ndec_window_scan=800 ndec_fmt_parse=936 ndec_valid=800
+	$(STACK_AUDIT) ndec_arm64.elf ndec_dom_parse_counted=816 ndec_dom_build=816 ndec_bind_parse=1088 \
+		ndec_bind_parse_stream=1088 ndec_window_scan=816 ndec_fmt_parse=816 ndec_valid=816
+	$(STACK_AUDIT) ../encvm/encvm_amd64.elf vj_vm_exec_full=1200 vj_vm_exec_fast=1200 vj_vm_exec_compact=1200
+	$(STACK_AUDIT) ../encvm/encvm_arm64.elf vj_vm_exec_full=1088 vj_vm_exec_fast=1088 vj_vm_exec_compact=1088
 
 gen-all-platforms:
 	@for p in $(SUPPORTED_PLATFORMS); do \

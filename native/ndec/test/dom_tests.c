@@ -21,6 +21,7 @@
 #include <criterion/criterion.h>
 
 #include "ndec/dom.h"
+#include "ndec/valid.h"
 #include "ndec_libc_allocator.h"
 
 /* --------------------------------------------------------------------
@@ -1518,4 +1519,81 @@ Test(scan_tape_bound, strict_counted_rejects_invalid_raw_bytes) {
   NdecPlanePop pop = {0, 0, 0};
   cr_assert_eq(ndec_scan_structurals_counted(boundary, 67, idx, &n_idx, 136, &pop), 0);
   cr_assert_neq(ndec_scan_structurals_strict_counted(boundary, 67, idx, &n_idx, 136, &pop), 0);
+}
+
+/* --------------------------------------------------------------------
+ * Input after a closed root. The build traps an index outside the frame
+ * bitset, so a walker that lets depth fall below -1 aborts here.
+ * -------------------------------------------------------------------- */
+
+static int valid_str(const char *json) {
+  size_t len    = strlen(json);
+  uint8_t *buf  = (uint8_t *)malloc(len + 64);
+  uint32_t *idx = (uint32_t *)malloc((len + 24) * sizeof(uint32_t));
+  cr_assert(buf != NULL && idx != NULL, "OOM");
+  memcpy(buf, json, len);
+  memset(buf + len, ' ', 64);
+  uint32_t n = 0;
+  int ok     = ndec_scan_structurals_ctl(buf, len, idx, &n, (uint32_t)(len + 24)) == 0;
+  ok         = ok && ndec_valid_walk(buf, idx, n) == 0;
+  free(idx);
+  free(buf);
+  return ok;
+}
+
+static int dom_str_ok(const char *json) {
+  json_dom d;
+  int err;
+  uint8_t *buf = dom_parse_str(json, &d, &err, JSON_DOM_STR_COPY);
+  json_dom_free(&d);
+  free(buf);
+  return err == 0;
+}
+
+static void expect_both(const char *json, int want) {
+  cr_expect_eq(valid_str(json), want, "valid(%s) != %d", json, want);
+  cr_expect_eq(dom_str_ok(json), want, "dom(%s) != %d", json, want);
+}
+
+Test(closed_root, trailing_input) {
+  static const char *roots[]    = {"[1]", "{\"a\":1}", "[]", "{}", "1", "\"s\"", "[[1]]", "{\"a\":[1]}"};
+  static const char *suffixes[] = {"]", "}", ",", ":", "[", "{", "1", "\"a\"", ",1", ",\"a\":1", ",[1", ",[1]",
+                                   ",{\"a\":1", "],[1", "},{\"a\":1", "],{\"a\":1", "},[1"};
+  char buf[64];
+  for (size_t r = 0; r < sizeof(roots) / sizeof(roots[0]); r++) {
+    expect_both(roots[r], 1);
+    for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
+      snprintf(buf, sizeof(buf), "%s%s", roots[r], suffixes[s]);
+      /* A digit after the root scalar 1 only extends the number. */
+      expect_both(buf, strcmp(buf, "11") == 0);
+    }
+  }
+}
+
+Test(closed_root, closer_runs) {
+  static const char *suffixes[] = {"", ",[1", ",{\"a\":1", ",1"};
+  char buf[1300];
+  for (int n = 1; n <= 600; n++) {
+    for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
+      memcpy(buf, "[1", 2);
+      memset(buf + 2, ']', (size_t)n);
+      strcpy(buf + 2 + n, suffixes[s]);
+      expect_both(buf, n == 1 && s == 0);
+      memcpy(buf, "{\"a\":1", 6);
+      memset(buf + 6, '}', (size_t)n);
+      strcpy(buf + 6 + n, suffixes[s]);
+      expect_both(buf, n == 1 && s == 0);
+    }
+  }
+}
+
+Test(closed_root, depth_limit) {
+  char buf[600];
+  for (int d = 255; d <= 257; d++) {
+    memset(buf, '[', (size_t)d);
+    buf[d] = '1';
+    memset(buf + d + 1, ']', (size_t)d);
+    buf[2 * d + 1] = '\0';
+    expect_both(buf, d <= JSON_DOM_MAX_DEPTH);
+  }
 }
