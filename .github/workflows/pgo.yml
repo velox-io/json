@@ -39,8 +39,10 @@ jobs:
         # Both modules are arch-canonical (one linux-built ELF per arch,
         # consumed by every OS): profiles must come from linux targets, so
         # there are no windows/darwin entries.
-        - { module: encvm, modes: 'fast full compact', target_os: linux,   target_arch: amd64, runner: ubuntu-latest }
-        - { module: ndec,  modes: default,             target_os: linux,   target_arch: amd64, runner: ubuntu-latest }
+        # The LLVM release's lld needs libxml2.so.2, which ubuntu-26.04 no longer
+        # ships, so the runners are pinned instead of following ubuntu-latest.
+        - { module: encvm, modes: 'fast full compact', target_os: linux,   target_arch: amd64, runner: ubuntu-24.04 }
+        - { module: ndec,  modes: default,             target_os: linux,   target_arch: amd64, runner: ubuntu-24.04 }
         - { module: encvm, modes: 'fast full compact', target_os: linux,   target_arch: arm64, runner: ubuntu-24.04-arm }
         - { module: ndec,  modes: default,             target_os: linux,   target_arch: arm64, runner: ubuntu-24.04-arm }
     steps:
