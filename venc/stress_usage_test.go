@@ -371,14 +371,15 @@ func TestStress_MarshalReturnPin_Heap(t *testing.T) {
 	runtime.ReadMemStats(&peak)
 	t.Logf("peak HeapInuse: %d KiB (held %d slices)", peak.HeapInuse>>10, len(hold))
 
-	// Loose upper bound on the peak. Current behavior pins only the pool's
-	// resident backing arrays (a few hundred KiB for 2000 small results); if
-	// someone changes the default path to allocate a fresh 32 KiB buffer per
-	// call instead of pool reuse, peak would jump to ~31 MiB and trip this.
-	const peakCeiling = 10 << 20 // 10 MiB
-	if peak.HeapInuse > peakCeiling {
-		t.Errorf("peak HeapInuse %d KiB exceeded ceiling %d MiB (pool reuse broken?)",
-			peak.HeapInuse>>10, peakCeiling>>20)
+	// Loose upper bound on the growth over the baseline, which holds whatever
+	// earlier tests cached. Current behavior pins only the pool's resident
+	// backing arrays (a few hundred KiB for 2000 small results); if someone
+	// changes the default path to allocate a fresh 32 KiB buffer per call
+	// instead of pool reuse, growth would jump to ~31 MiB and trip this.
+	const growthCeiling = 10 << 20 // 10 MiB
+	if growth := int64(peak.HeapInuse) - int64(baseline.HeapInuse); growth > growthCeiling {
+		t.Errorf("HeapInuse grew %d KiB, ceiling %d MiB (pool reuse broken?)",
+			growth>>10, growthCeiling>>20)
 	}
 
 	// Phase 2: drop all references and force GC. Nothing the pool handed out
