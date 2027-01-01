@@ -5,8 +5,8 @@
  * remain out of line because that target is uncommon. The shared atof_ctx keeps
  * multi-precision correction scratch off the native call stack.
  *
- * Tape emission preserves exact integers as signed or unsigned payloads, ordinary
- * real numbers as binary64 plus a stable StrArena text span, and numbers that
+ * Tape emission preserves exact integers as signed or unsigned payloads, -0 and
+ * ordinary real numbers as binary64 plus a stable StrArena text span, and numbers that
  * require source fidelity as TAPE_NUM_RAW. Construction copies the span but does
  * not parse binary32; a later float32 bind performs that uncommon work lazily.
  * Callers provide readable padding after the input so digit and SWAR probes can
@@ -292,6 +292,13 @@ INLINE int dom_visit_number(atof_ctx *atof, const uint8_t *src, uint64_t **tape_
 
   float_done:
     if (UNLIKELY(dirty_end)) return -1;
+    /* A product just past the range, 8e308, rounds to an infinity, which JSON
+     * cannot spell. Like the tokens the gates above reject, it keeps its text. */
+    if (UNLIKELY(!__builtin_isfinite(dv))) {
+      if (dom_emit_num_raw(src, p, &tape_p, str_arena_base, str_pp, str_limit)) return -1;
+      *tape_pp = tape_p;
+      return 0;
+    }
     /* Store the decimal span in stable str_arena storage. The rare float32
      * binder reparses it out of line at binary32 precision. */
     uint64_t raw;
@@ -335,6 +342,18 @@ INLINE int dom_visit_number(atof_ctx *atof, const uint8_t *src, uint64_t **tape_
     }
   }
 
+  if (UNLIKELY(neg && i == 0)) {
+    /* No integer holds the sign of -0, so it is a double. Its text is the only
+     * one of two bytes a double has, which tells it from 0.0 where an integer
+     * destination binds it. */
+    uint64_t raw;
+    if (UNLIKELY(is_non_delim(*p))) return -1;
+    if (UNLIKELY(dom_store_num_text(src, p, str_arena_base, str_pp, str_limit, &raw))) return -1;
+    *tape_p++ = ((uint64_t)'d' << 56) | raw;
+    *tape_p++ = (uint64_t)1 << 63;
+    *tape_pp  = tape_p;
+    return 0;
+  }
   if (i > (uint64_t)INT64_MAX) {
     *tape_p++ = ((uint64_t)'u' << 56);
     *tape_p++ = i;

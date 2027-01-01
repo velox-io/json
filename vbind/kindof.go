@@ -201,6 +201,9 @@ func (b *builder) buildOneKindofTable(hostUT *typ.UniType, si *typ.StructTypeInf
 		if err != nil {
 			return err
 		}
+		if b.boxesWrongly(typeIdx, c.Target) {
+			return fmt.Errorf("vbind: kindof %s field %q case %s targets %s, %s", host, si.Fields[kindofFieldIdx].JSONName, kindofKindNames[c.KindIdx], c.Target, directCaseAdvice(b.types[typeIdx].Kind, c.Target, false))
+		}
 		caseTypeIdx[c.KindIdx] = uint16(typeIdx)
 		if isIface {
 			itab, err := computeItab(kindofFieldType, c.Target)

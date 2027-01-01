@@ -94,6 +94,13 @@ func adversarialDocs() []struct {
 	add("wideescapes", `["`+strings.Repeat(`é`, 2000)+`"]`)
 	add("surrogates", `["`+strings.Repeat(`😀`, 2000)+`"]`)
 	add("longnum", "["+strings.Repeat("123456789012345678901234567890,", 500)+"1]")
+	// Numbers that keep their text for want of a float64, and tokens that cost
+	// the arena as many bytes as they take in the source.
+	add("overflow", "["+strings.Repeat("8e308,", 2000)+"8e308]")
+	add("overflowvals", "{"+strings.Repeat(`"":8e308,`, 2000)+`"":8e308}`)
+	add("negzero", "["+strings.Repeat("-0,", 2000)+"-0]")
+	add("negzerovals", "{"+strings.Repeat(`"":-0,`, 2000)+`"":-0}`)
+	add("control", "["+strings.Repeat("\"\x01\",", 2000)+"\"\x01\"]")
 	add("mixed", "["+strings.Repeat(`1,"s",[[]],{"k":{}},true,null,`, 500)+"1]")
 	return out
 }

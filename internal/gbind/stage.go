@@ -107,6 +107,30 @@ func (c *binder) drainDeferred() {
 	c.deferred = c.deferred[:0]
 }
 
+// flushOverwritten runs the staged hooks before a null or an array rewrites
+// slice or array storage one of them targets, as BIND_FLUSH_OVERWRITTEN does.
+func (c *binder) flushOverwritten(dst unsafe.Pointer, ti uint32) {
+	if len(c.deferred) == 0 {
+		return
+	}
+	if k := c.typ(ti).Kind; k != vbind.KindSlice && k != vbind.KindArray {
+		return
+	}
+	if c.stagedIn(dst, c.size(ti)) {
+		c.drainDeferred()
+	}
+}
+
+// stagedIn reports whether a staged hook writes into the n bytes at p.
+func (c *binder) stagedIn(p unsafe.Pointer, n uintptr) bool {
+	for i := range c.deferred {
+		if uintptr(c.deferred[i].target)-uintptr(p) < n {
+			return true
+		}
+	}
+	return false
+}
+
 // rebase follows a slice growth: the n bytes at old now live at moved, so
 // the hook targets among them move too.
 func (c *binder) rebase(old unsafe.Pointer, n uintptr, moved unsafe.Pointer) {

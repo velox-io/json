@@ -435,6 +435,11 @@ const (
 	// continuations and must survive every yield and nested case descent.
 	BindPhaseTapeBindRoot uint32 = 16
 
+	// BindPhaseTapeBindMapContinue and BindPhaseTapeBindMapOpenRetry are the tape
+	// walk's counterparts of BindPhaseMapContinue and BindPhaseMapOpenRetry.
+	BindPhaseTapeBindMapContinue  uint32 = 19
+	BindPhaseTapeBindMapOpenRetry uint32 = 20
+
 	// BindPhaseArrayValueBegin resumes a stream element after its slot and count
 	// are committed but before its body binds, allowing Go to register nested
 	// stream handlers at that boundary.
@@ -512,6 +517,10 @@ const (
 	BindErrUnsettableEmbed uint32 = 41
 )
 
+// BindSyntaxOffValue is the Yield.Arg1 of a BindErrSyntax at a token that
+// stands where no value is due: a key, a colon, or what follows a value.
+const BindSyntaxOffValue uint32 = 0xFFFFFFFF
+
 // BindMachineSize is the shared allocation limit for the complete native
 // machine, including frames and C-private auxiliary state. The C entry point
 // asserts sizeof(NdecBindMachine) does not exceed it. Atof storage is allocated
@@ -528,6 +537,10 @@ const (
 	BindMapRegionHeaderSize = vbind.RegionHeaderSize
 	BindMapValOff           = vbind.MapValOff
 	BindMapRegionSlots      = vbind.RegionSlotsPerMap
+
+	// BindRebindStackSize mirrors BIND_REBIND_STACK_SIZE; the arena bounds in
+	// vbind derive from it.
+	BindRebindStackSize = vbind.MaxCaseDescents
 )
 
 // BindMachineCursorOffset locates NdecBindMachine.cursor immediately after the

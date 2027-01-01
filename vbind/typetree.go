@@ -792,6 +792,11 @@ type TypeTree struct {
 	// TapeBindMayAppendStrings reports that UnmarshalValue can append copied
 	// discriminators or quoted strings to the input document's string arena.
 	//
+	// StrCopies and TapeBindStrCopies bound how often a string already in the
+	// string arena is copied there again, by a JSON bind and by UnmarshalValue.
+	// TapeLevels bounds how many merged tapes can hold the same source bytes, at
+	// least one. See arenabound.go.
+	//
 	// HasRawSpan reports that some RawMessage or Unmarshaler is reachable from
 	// Root, i.e. a binding can record a raw JSON span. Only the streaming
 	// engine consults it: a span crossing a window edge must be materialized
@@ -804,6 +809,9 @@ type TypeTree struct {
 	HasPolyField             bool
 	HasSplitTape             bool
 	TapeBindMayAppendStrings bool
+	StrCopies                int
+	TapeBindStrCopies        int
+	TapeLevels               int
 	HasRawSpan               bool
 
 	// HasStreamField reports that some Stream[T] is reachable from Root. The

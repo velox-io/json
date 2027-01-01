@@ -49,9 +49,10 @@ func (a *Allocator) NoteParsedBytes(srcLen int) {
 // a trailing source separator, so the sentinel overhang is at most one byte.
 const StrArenaTail = 64
 
-// A fresh string arena covers several worst-case parses. Each parse consumes
-// at most srcLen bytes, so a buffer of strArenaAmortize*srcLen+StrArenaTail
-// serves strArenaAmortize parses per allocation. A larger factor would
+// A fresh string arena covers several parses. A parse decodes at most srcLen
+// bytes, and what a tree may copy again (TypeTree.StrArenaBound) is rare, so
+// headroom past the bound counts in source bytes: a tree without copies gets
+// strArenaAmortize*srcLen+StrArenaTail. A larger factor would
 // amortize mallocgc further but hold more memory live when actual string
 // content is small; 3 keeps steady-state live memory near srcLen per parse.
 const strArenaAmortize = 3
@@ -62,6 +63,10 @@ const tapeAmortize = 3
 func mapBufCapFor(minBytes uint32) int {
 	return max(min(max(int(minBytes)*mapBufHeadroom, mapBufMinBytes), mapBufMaxBytes), int(minBytes))
 }
+
+// DeferredDrainRecords is the capacity of Allocator.DeferredDrain in 24 byte
+// UnmarshalRecord entries.
+const DeferredDrainRecords = 16
 
 // Allocator is single-owner mutable parse state. Reuse across parses requires
 // exclusive access to every method.
@@ -291,7 +296,7 @@ func NewAllocator(tt *TypeTree, opts ...AllocOption) *Allocator {
 		o(a)
 	}
 
-	a.DeferredDrain = make([]byte, 16*24)
+	a.DeferredDrain = make([]byte, DeferredDrainRecords*24)
 
 	a.MapBuf = make([]byte, mapBufCapFor(tt.MapBufMinBytes))
 
@@ -612,7 +617,9 @@ func (a *Allocator) PinMap(ci uint32, hmap unsafe.Pointer) {
 func (a *Allocator) ServeSliceGrow(sc *SlotClass, hdr *gort.SliceHeader) error {
 	a.statsSliceGrow(sc)
 
-	floor := a.slotBatchMax >> 2
+	// A ceiling below four must still serve one element: native asks again for
+	// an open slice of no capacity.
+	floor := max(a.slotBatchMax>>2, 1)
 	needCap := uint32(max(hdr.Len*2, int(floor)))
 	// A zero length grow is block exhaustion at array open, shared by every
 	// slice of the class; only a slice outgrowing its backing trains or
@@ -637,13 +644,7 @@ func (a *Allocator) ServeSliceGrow(sc *SlotClass, hdr *gort.SliceHeader) error {
 		// into a fresh array, so both are staged for the barriered release.
 		a.retained = append(a.retained, data)
 		old, oldCap := hdr.Data, hdr.Cap
-		if hdr.Data == nil {
-			hdr.Len = 0
-		} else if hdr.Len > 0 {
-			gort.Memmove(data, hdr.Data, uintptr(hdr.Len)*uintptr(sc.ElemSize))
-		}
-		hdr.Data = data
-		hdr.Cap = dataCap
+		sc.moveSlice(hdr, data, dataCap)
 		a.retireLoose(sc, old, oldCap)
 		a.loose = append(a.loose, looseBacking{sc: sc, data: data, cap: dataCap})
 		return nil
@@ -667,20 +668,29 @@ func (a *Allocator) ServeSliceGrow(sc *SlotClass, hdr *gort.SliceHeader) error {
 	// the unused tail. The grown slice is the new block's borrower.
 	sc.BorrowStart, sc.Offset = sc.Offset, sc.Limit
 
-	if hdr.Data == nil {
-		hdr.Data = data
-		hdr.Cap = int(blockCap)
-		hdr.Len = 0
-	} else {
-		if hdr.Len > 0 {
-			// Source and destination are typed backings that remain GC-reachable
-			// throughout the raw copy.
-			gort.Memmove(data, hdr.Data, uintptr(hdr.Len)*uintptr(sc.ElemSize))
-		}
-		hdr.Data = data
-		hdr.Cap = int(blockCap)
-	}
+	sc.moveSlice(hdr, data, int(blockCap))
 	return nil
+}
+
+// moveSlice points hdr at the zeroed backing data and moves its elements
+// there. A nil hdr.Data opens an empty slice.
+//
+// The elements may hold pointers that only the old backing keeps alive, and
+// the new backing may already have been scanned, so the copy has to mark them.
+// Rooting the old backing would not do: another destination may share it, and
+// native would then overwrite its elements without a barrier.
+func (sc *SlotClass) moveSlice(hdr *gort.SliceHeader, data unsafe.Pointer, dataCap int) {
+	switch {
+	case hdr.Data == nil:
+		hdr.Len = 0
+	case hdr.Len == 0:
+	case sc.Flags&SlotNoPtr != 0:
+		gort.Memmove(data, hdr.Data, uintptr(hdr.Len)*uintptr(sc.ElemSize))
+	default:
+		gort.TypedSliceCopy(sc.RType, data, hdr.Len, hdr.Data, hdr.Len)
+	}
+	hdr.Data = data
+	hdr.Cap = dataCap
 }
 
 // OpenSlice, GrowSlice, and CloseSlice are the slice protocol of a binder
@@ -692,13 +702,8 @@ func (a *Allocator) ServeSliceGrow(sc *SlotClass, hdr *gort.SliceHeader) error {
 // OpenSlice gives the empty slice hdr of class sc its first backing.
 func (a *Allocator) OpenSlice(sc *SlotClass, hdr *gort.SliceHeader) {
 	if sc.Mode == slotRecBatch {
-		r := sc.RecBatch()
-		if bk, ok := r.take(0); ok {
-			*hdr = gort.SliceHeader{Data: bk, Cap: int(recBatchRowCap(0))}
-			return
-		}
 		*hdr = gort.SliceHeader{}
-		_ = r.ServeRefill(a, 0, hdr)
+		_ = sc.RecBatch().ServeRefill(a, 0, hdr)
 		return
 	}
 	if sc.Offset == sc.Limit {
@@ -724,18 +729,7 @@ func (a *Allocator) GrowSlice(sc *SlotClass, hdr *gort.SliceHeader) {
 		_ = r.ServeBypass(a, next, hdr)
 		return
 	}
-	row := recBatchRowIdx(next)
-	bk, ok := r.take(row)
-	if !ok {
-		_ = r.ServeRefill(a, row, hdr)
-		return
-	}
-	old, oldCap := hdr.Data, hdr.Cap
-	if hdr.Len > 0 {
-		gort.Memmove(bk, old, uintptr(hdr.Len)*uintptr(sc.ElemSize))
-	}
-	hdr.Data, hdr.Cap = bk, int(next)
-	r.free(old, uint32(oldCap))
+	_ = r.ServeRefill(a, recBatchRowIdx(next), hdr)
 }
 
 // CloseSlice commits the first n elements at data to the class ledger and
@@ -811,26 +805,24 @@ func (sc *SlotClass) ClearBacking(data unsafe.Pointer, n uintptr) {
 	gort.MemclrHasPointers(data, n)
 }
 
-// EnsureStrArena preserves its monotonic cursor across parses. Published Value
-// documents keep displaced backings reachable; retained stages a fresh backing
-// for publication at the next release.
-func (a *Allocator) EnsureStrArena(srcLen int) {
-	need := srcLen + StrArenaTail
+// EnsureStrArena reserves need bytes for a parse of srcLen source bytes. It
+// preserves its monotonic cursor across parses. Published Value documents keep
+// displaced backings reachable; retained stages a fresh backing for
+// publication at the next release.
+func (a *Allocator) EnsureStrArena(srcLen, need int) {
 	if cap(a.StrArena) >= need {
 		return
 	}
-	newCap := max(strArenaAmortize*srcLen+StrArenaTail, need)
-	a.StrArena = gort.MakeDirtyBytes(int(newCap), int(newCap))
+	newCap := need + (strArenaAmortize-1)*srcLen
+	a.StrArena = gort.MakeDirtyBytes(newCap, newCap)
 	a.retained = append(a.retained, unsafe.Pointer(unsafe.SliceData(a.StrArena)))
 }
 
-// EnsureStrArenaExact reserves srcLen+StrArenaTail without the cross-parse
-// amortization factor, for trees that install scoped arena views: the
-// level-zero view backs only root content, but contiguous parses have no
-// string-arena growth yield, so the full remaining-input bound must hold from
-// the first native run.
-func (a *Allocator) EnsureStrArenaExact(srcLen int) {
-	need := srcLen + StrArenaTail
+// EnsureStrArenaExact reserves need bytes without the cross-parse amortization
+// headroom, for trees that install scoped arena views: the level-zero view
+// backs only root content, but contiguous parses have no string-arena growth
+// yield, so the full remaining-input bound must hold from the first native run.
+func (a *Allocator) EnsureStrArenaExact(need int) {
 	if cap(a.StrArena) >= need {
 		return
 	}
@@ -855,12 +847,16 @@ func (a *Allocator) CommitTapeArena(used int) {
 // byte below used at the same offset: tape string entries and pending drains
 // resolve their offsets against the new base. The displaced backing joins
 // retained because typed strings published earlier in this parse still point
-// into it. It returns the displaced base, or nil when no growth happened.
-func (a *Allocator) GrowStrArenaPreserve(used, need int) unsafe.Pointer {
+// into it. need counts what one decode takes and what may be copied again;
+// headroom covers further decodes only, as copies are rare. It returns the
+// displaced base, or nil when no growth happened.
+func (a *Allocator) GrowStrArenaPreserve(used, need, decode int) unsafe.Pointer {
 	if cap(a.StrArena) >= need {
 		return nil
 	}
-	newCap := max(strArenaAmortize*need, need)
+	// At least doubling keeps the growths of one value within the machine's
+	// provenance table.
+	newCap := max(need+(strArenaAmortize-1)*min(need, decode), 2*cap(a.StrArena))
 	grown := gort.MakeDirtyBytes(int(newCap), int(newCap))
 	copy(grown, a.StrArena[:used])
 	displaced := unsafe.Pointer(unsafe.SliceData(a.StrArena))
@@ -874,13 +870,12 @@ func (a *Allocator) GrowStrArenaPreserve(used, need int) unsafe.Pointer {
 // distances written before the growth remain valid. The displaced backing is
 // staged in retained, matching GrowStrArenaPreserve: a stale base pointer in
 // the write-barrier buffer still names a live span when Release's barriered
-// clear shades it.
-func (a *Allocator) GrowTapeArenaPreserve(used, need int) {
+// clear shades it. limit caps the headroom; the caller rejects a need past it.
+func (a *Allocator) GrowTapeArenaPreserve(used, need, limit int) {
 	if cap(a.TapeArena) >= need {
 		return
 	}
-	newCap := max(tapeAmortize*need, need)
-	grown := make([]uint64, newCap)
+	grown := make([]uint64, a.tapeArenaCap(need, limit))
 	copy(grown, a.TapeArena[:used])
 	a.retained = append(a.retained, unsafe.Pointer(unsafe.SliceData(a.TapeArena)))
 	a.TapeArena = grown
@@ -914,14 +909,21 @@ func (a *Allocator) ArenaViewCaps() (str, tape int) {
 // the monotonic cursor across parses. The caller must provide a valid bound
 // because native writes rely on the reserved capacity. Published Value documents
 // keep displaced backings reachable, and retained stages the fresh backing for
-// publication at the next release.
-func (a *Allocator) EnsureTapeArena(words int) {
+// publication at the next release. limit caps the headroom; the caller rejects
+// words past it.
+func (a *Allocator) EnsureTapeArena(words, limit int) {
 	if cap(a.TapeArena) >= words {
 		return
 	}
-	newCap := max(tapeAmortize*words, words)
-	a.TapeArena = make([]uint64, newCap)
+	a.TapeArena = make([]uint64, a.tapeArenaCap(words, limit))
 	a.retained = append(a.retained, unsafe.Pointer(unsafe.SliceData(a.TapeArena)))
+}
+
+// tapeArenaCap amortizes need within limit, so headroom alone never carries an
+// arena past the largest capacity the caller accepts. Few documents fill more
+// than one level of merged tapes, so headroom counts in levels.
+func (a *Allocator) tapeArenaCap(need, limit int) int {
+	return max(min(need+(tapeAmortize-1)*(need/max(a.Tree.TapeLevels, 1)), limit), need)
 }
 
 // TapeHighWater reports the largest completed native scan bound recorded by

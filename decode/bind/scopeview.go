@@ -1,7 +1,7 @@
 package bind
 
 import (
-	"fmt"
+	"slices"
 	"unsafe"
 
 	"github.com/velox-io/json/gort"
@@ -27,6 +27,8 @@ type scopeViews struct {
 	parentStrBase   *byte
 	parentStrCap    uint64
 	parentStrUsed   uint64
+	parentStrStart  uint64
+	parentTapeStart uint64
 	parentGenStart  uint64
 	parentTapeView  []uint64
 	parentTapeBase  *uint64
@@ -34,7 +36,7 @@ type scopeViews struct {
 	parentTapeUsed  uint64
 	parentTapeNeed  uint32
 	parentValueTape *uint64
-	parentValueDoc  unsafe.Pointer
+	parentValueDoc  *valueabi.Doc
 
 	// typeIdx names the stream type; its TypePublishesValue bit gates doc
 	// snapshots for this scope's element subtree.
@@ -44,6 +46,12 @@ type scopeViews struct {
 	// generation publishes one snapshot, so Values bound by earlier
 	// generations keep resolving against their own copies.
 	doc *valueabi.Doc
+
+	// tapeAliases are the docs of Values a case descent bound straight onto the
+	// tape scratch during this generation, and outer is the enclosing scope
+	// that collects them once this one ends.
+	tapeAliases []tapeAlias
+	outer       *scopeViews
 
 	// provFloor is the provenance table height at scope entry. Entries
 	// recorded above it name retired backings of this scope's own
@@ -55,6 +63,12 @@ type scopeViews struct {
 	hasTape bool
 }
 
+// tapeAlias is a doc whose tape is the arena span starting at word off.
+type tapeAlias struct {
+	doc *valueabi.Doc
+	off int
+}
+
 // remainingSource reports the source bytes the binder has not consumed. The
 // cursor slot at the last yield holds the next structural's source offset;
 // the scan sentinel entries hold srcLen.
@@ -64,7 +78,8 @@ func remainingSource(m *ndec.BindMachine, srcLen int) int {
 }
 
 // scopeTapeBound mirrors the parse-level ceiling from unmarshalPadded over the
-// remaining source: the split-tape surcharge is per dual-view site.
+// remaining source: the split-tape surcharge is per dual-view site. No scan
+// measures a scope, so the reserve covers every level of merged tapes.
 func scopeTapeBound(p *Parser, remaining int) int {
 	ceiling := remaining
 	if p.tt.HasSplitTape {
@@ -74,7 +89,7 @@ func scopeTapeBound(p *Parser, remaining int) int {
 			ceiling = 2 * remaining
 		}
 	}
-	return ceiling + 3
+	return ceiling + 3 + (p.tt.TapeLevels-1)*(remaining+1)
 }
 
 // viewBounds reports the source bounds sizing one generation of a scope's
@@ -87,10 +102,10 @@ func scopeTapeBound(p *Parser, remaining int) int {
 // growth has inflated it past twice that bound.
 func (p *Parser) viewBounds(m *ndec.BindMachine) (str, words int) {
 	if f := p.feed; f != nil {
-		return f.n + vbind.StrArenaTail, 2*f.n + 64
+		return p.tt.StrArenaBound(f.n), p.tt.TapeBound(f.n)
 	}
 	remaining := remainingSource(m, len(p.src))
-	return remaining + vbind.StrArenaTail, scopeTapeBound(p, remaining)
+	return p.tt.StrArenaBound(remaining), scopeTapeBound(p, remaining)
 }
 
 // installScopeViews installs a fresh view pair for one stream scope after
@@ -108,9 +123,10 @@ func (p *Parser) installScopeViews(m *ndec.BindMachine, typeIdx uint32) (*scopeV
 	// window edge under the feed driver.
 	drainDeferredRecords(p, m)
 	_, words := p.viewBounds(m)
-	if hasTape && words > maxSeamDistance {
-		return nil, fmt.Errorf("vjson: input too large: a %d-word tape arena exceeds the %d-word seam distance limit",
-			words, maxSeamDistance)
+	if hasTape {
+		if err := checkTapeWords(words); err != nil {
+			return nil, err
+		}
 	}
 	v := &scopeViews{
 		parentStrView:   p.alloc.StrArena,
@@ -124,14 +140,20 @@ func (p *Parser) installScopeViews(m *ndec.BindMachine, typeIdx uint32) (*scopeV
 		parentTapeUsed:  m.Alloc.TapeUsed,
 		parentTapeNeed:  m.Alloc.TapeNeed,
 		parentValueTape: m.Alloc.ValueTape,
-		parentValueDoc:  m.Alloc.ValueDoc,
+		parentValueDoc:  p.doc,
 		typeIdx:         typeIdx,
 		provFloor:       m.StrProvCount(),
 		hasStr:          hasStr,
 		hasTape:         hasTape,
 	}
+	if p.feed != nil {
+		v.parentStrStart, v.parentTapeStart = p.feed.strStart, p.feed.tapeStart
+	}
 	v.installFresh(p, m)
 	v.freshDoc(p, m)
+	if hasTape {
+		v.outer, p.tapeScope = p.tapeScope, v
+	}
 	return v, nil
 }
 
@@ -146,12 +168,16 @@ func (v *scopeViews) installFresh(p *Parser, m *ndec.BindMachine) {
 		m.Alloc.StrArenaCap = uint64(cap(p.alloc.StrArena))
 		m.Alloc.StrGenStart = 0
 		m.Core.StrUsed = 0
+		if f := p.feed; f != nil {
+			f.strStart = f.offset(m)
+		}
 	}
 	if v.hasTape {
 		p.alloc.InstallScopedTapeView(words)
 		m.Alloc.TapeArena = (*uint64)(unsafe.SliceData(p.alloc.TapeArena))
 		m.Alloc.TapeArenaCap = uint64(cap(p.alloc.TapeArena))
 		m.Alloc.TapeUsed = 0
+		v.markTapeStart(p, m)
 		m.Alloc.TapeNeed = uint32(words)
 		m.Alloc.ValueTape = (*uint64)(unsafe.SliceData(p.alloc.TapeArena))
 	}
@@ -161,8 +187,7 @@ func (v *scopeViews) installFresh(p *Parser, m *ndec.BindMachine) {
 // carry this doc, and the generation's publish snapshots its words into it.
 func (v *scopeViews) freshDoc(p *Parser, m *ndec.BindMachine) {
 	if v.hasTape && p.alloc.Tree.TypePublishesValue[v.typeIdx] {
-		v.doc = &valueabi.Doc{}
-		m.Alloc.ValueDoc = unsafe.Pointer(v.doc)
+		v.doc = p.newDoc(m)
 	}
 }
 
@@ -174,13 +199,40 @@ func (v *scopeViews) freshDoc(p *Parser, m *ndec.BindMachine) {
 // string headers in items keep alive. Feed docs never borrow the source:
 // docSrc is nil while windows relocate under the driver.
 func (v *scopeViews) publish(p *Parser, m *ndec.BindMachine) {
-	if v.doc == nil {
+	if v.doc == nil && len(v.tapeAliases) == 0 {
 		return
 	}
-	v.doc.StrArena = p.alloc.StrArena[:m.Core.StrUsed]
-	v.doc.Src = p.docSrc()
+	var tape []uint64
 	if used := int(m.Alloc.TapeUsed); used > 0 {
-		v.doc.Tape = snapshotTape(p.alloc.TapeArena, used)
+		tape = snapshotTape(p.alloc.TapeArena, used)
+	}
+	if v.doc != nil {
+		v.doc.StrArena = p.alloc.StrArena[:m.Core.StrUsed]
+		v.doc.Src = p.docSrc()
+		v.doc.Tape = tape
+	}
+	// Values bound from the scratch tape move to the snapshot as well. Native
+	// closed their tape before the case walk read it and TapeUsed only grows
+	// within a generation, so the snapshot holds them. The copy keeps a scope
+	// exit that unwinds an error or a panic from raising one of its own.
+	for _, a := range v.tapeAliases {
+		if end := a.off + len(a.doc.Tape); end <= len(tape) {
+			a.doc.Tape = tape[a.off:end]
+		} else {
+			a.doc.Tape = slices.Clone(a.doc.Tape)
+		}
+	}
+	clear(v.tapeAliases)
+	v.tapeAliases = v.tapeAliases[:0]
+}
+
+// noteTapeAlias records a doc whose tape starts at base when that lies in the
+// scope's tape scratch. Any other tape is never written again while a doc roots
+// it, so it needs no snapshot.
+func (v *scopeViews) noteTapeAlias(m *ndec.BindMachine, doc *valueabi.Doc, base *uint64) {
+	off := (uintptr(unsafe.Pointer(base)) - uintptr(unsafe.Pointer(m.Alloc.TapeArena))) / unsafe.Sizeof(*base)
+	if off < uintptr(m.Alloc.TapeArenaCap) {
+		v.tapeAliases = append(v.tapeAliases, tapeAlias{doc: doc, off: int(off)})
 	}
 }
 
@@ -203,7 +255,15 @@ func (v *scopeViews) recycleTape(p *Parser, m *ndec.BindMachine) {
 		return
 	}
 	m.Alloc.TapeUsed = 0
+	v.markTapeStart(p, m)
 	v.freshDoc(p, m)
+}
+
+// markTapeStart records where in a feed the tape generation begins.
+func (v *scopeViews) markTapeStart(p *Parser, m *ndec.BindMachine) {
+	if f := p.feed; f != nil {
+		f.tapeStart = f.offset(m)
+	}
 }
 
 // dropScopedProv truncates provenance entries this scope's own growths
@@ -241,9 +301,9 @@ func (v *scopeViews) rotate(p *Parser, m *ndec.BindMachine) {
 // maybeRotate shrinks the pair when it holds at least twice the view bound.
 // The threshold is one policy over two bound meanings (viewBounds): the
 // remaining document under contiguous input, where halving marks real
-// progress toward the end, and the window under the feed driver, where the
-// amortized growth factor guarantees the threshold fires once per growth and
-// the view resets to the window size. It reports whether a rotation happened,
+// progress toward the end, and the window under the feed driver, where growth
+// with the bytes a generation has read crosses the threshold and the view
+// resets to the window size. It reports whether a rotation happened,
 // so the caller can skip the provenance floor advance that a fresh view
 // already resets.
 func (v *scopeViews) maybeRotate(p *Parser, m *ndec.BindMachine) bool {
@@ -267,17 +327,37 @@ func (v *scopeViews) restore(p *Parser, m *ndec.BindMachine) {
 	if v == nil {
 		return
 	}
+	if v.hasTape {
+		p.tapeScope, v.outer = v.outer, nil
+	}
 	v.publish(p, m)
-	p.alloc.StrArena = v.parentStrView
+	// The allocator's slices are the last roots of the scoped backings, so the
+	// machine lets go of them first.
 	m.Alloc.StrArena = v.parentStrBase
 	m.Alloc.StrArenaCap = v.parentStrCap
 	m.Core.StrUsed = v.parentStrUsed
 	m.Alloc.StrGenStart = v.parentGenStart
-	p.alloc.TapeArena = v.parentTapeView
 	m.Alloc.TapeArena = v.parentTapeBase
 	m.Alloc.TapeArenaCap = v.parentTapeCap
 	m.Alloc.TapeUsed = v.parentTapeUsed
 	m.Alloc.TapeNeed = v.parentTapeNeed
 	m.Alloc.ValueTape = v.parentValueTape
-	m.Alloc.ValueDoc = v.parentValueDoc
+	p.setDoc(m, v.parentValueDoc)
+	p.alloc.StrArena = v.parentStrView
+	if p.feed != nil {
+		p.feed.strStart, p.feed.tapeStart = v.parentStrStart, v.parentTapeStart
+	}
+	p.alloc.TapeArena = v.parentTapeView
+}
+
+// reserveParent makes restored parent views fit the live window. They date
+// from scope entry, and every window mounted since then reserved in the
+// scope's views alone, so native could write the root content after the
+// stream past their end. A contiguous parse reserved the whole document.
+func (v *scopeViews) reserveParent(p *Parser, m *ndec.BindMachine) error {
+	f := p.feed
+	if v == nil || f == nil || m.HasTapeCursor(p.structural) {
+		return nil
+	}
+	return p.reserveWindow(m, f.n-f.unconsumedOff(m))
 }

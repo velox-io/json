@@ -7,7 +7,7 @@
 // so these jump straight to the exported symbols instead of through
 // function pointers into a mapped blob.
 //
-// stackReserve commits Go stack headroom for the deeper bind entries; the
+// stackReserve commits Go stack headroom for the deeper entries; the
 // instrumented C frames only grow past the production ones.
 
 TEXT ·stackReserve(SB), $384-0

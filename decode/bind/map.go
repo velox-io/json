@@ -81,11 +81,19 @@ func drainAllMapSlots(p *Parser, m *ndec.BindMachine) {
 		return
 	}
 
-	// Live region offsets from frames[0..depth]. A frame is a live map iff
+	// Live region offsets from the frames. A frame is a live map iff
 	// Kind == KindMap and FrameMapRegion() != nil. The linear region walk
 	// produced ascending offsets, so filtering preserves ascending order.
+	//
+	// The pushes of this parse wrote every frame below depth. The one at depth is
+	// the current container's own, which native writes only once a map is open. In
+	// any other state it still holds what an earlier parse left there, and taking
+	// that for a live map would keep a region nothing will ever close.
 	maxLiveD := depth
-	if maxLiveD <= 0 {
+	if vbind.Kind(m.Core.CurType.Kind) != vbind.KindMap || mapOpenRetry(m.Core.Phase) {
+		maxLiveD--
+	}
+	if depth <= 0 {
 		maxLiveD = -1
 	}
 	for _, off := range s.offsets {
@@ -208,13 +216,20 @@ func drainAllMapSlots(p *Parser, m *ndec.BindMachine) {
 	}
 }
 
+// mapOpenRetry reports a phase in which native resumes at the open of a map
+// that has no region yet.
+func mapOpenRetry(phase uint32) bool {
+	return phase == ndec.BindPhaseMapOpenRetry || phase == ndec.BindPhaseTapeBindMapOpenRetry
+}
+
 // drainMapSlotsOnAbort publishes the complete entries a walk error stranded,
 // so every map that already closed keeps its contents. It mirrors the Go
 // engine's error exits, which close a non-deferred map's region as the error
 // unwinds. Deferred-valued regions stay unpublished: their entries point at
 // intermediate slots the never-run hooks would have filled, and the Go engine
-// drops those on error too. Key conversion failures are dropped; the walk
-// error that caused the abort keeps precedence.
+// drops those on error too, unless the walk ended and settles them. Key
+// conversion failures are dropped; the walk error that caused the abort keeps
+// precedence.
 func drainMapSlotsOnAbort(p *Parser, m *ndec.BindMachine) {
 	if m.Alloc.MapBufUsed == 0 {
 		return
@@ -236,6 +251,10 @@ func drainMapSlotsOnAbort(p *Parser, m *ndec.BindMachine) {
 		entriesBase := unsafe.Add(unsafe.Pointer(r), ndec.BindMapRegionHeaderSize)
 		_ = drainKVSlots(r.Hmap, entriesBase, int(r.EntryCount), info, uintptr(r.Stride), uintptr(ndec.BindMapValOff),
 			&p.mapKeys)
+		// A walk that carried a mismatch to its end settles after this drain. The
+		// published entries must not enter their map, nor their keys' hooks run,
+		// a second time.
+		r.EntryCount = 0
 	}
 }
 

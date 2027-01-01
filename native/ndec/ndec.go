@@ -43,11 +43,16 @@ func WindowScanRun(ctx unsafe.Pointer) {
 	vjNdecWindowScan(ctx)
 }
 
+// FmtParseRun reserves stack because the amd64 formatter chain (840B) exceeds
+// Go's 800B nosplit budget.
+//
+//go:noinline
 func FmtParseRun(ctx unsafe.Pointer) {
 	if !Available {
 		goFmtParse((*FmtContext)(ctx))
 		return
 	}
+	stackReserve()
 	vjNdecFmtParse(ctx)
 }
 

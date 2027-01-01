@@ -30,8 +30,17 @@ func (p *Parser) serveTapeBindValue(m *ndec.BindMachine) error {
 	doc := &valueabi.Doc{
 		Tape:     unsafe.Slice(sourceBase, end),
 		StrArena: strArena[:m.Core.StrUsed],
-		// Src preserves the source coordinate space for raw-string entries.
-		Src: unsafe.Slice(m.Ctx.Src, m.Ctx.SrcLen),
+		// Native copies every string of a merged tape into the arena, and a
+		// feed window moves, so a feed doc holds no source.
+		Src: p.docSrc(),
+	}
+
+	// The doc points into the tape arena before the parse commits it. A failed
+	// parse must therefore keep the extent, and a stream scope, which reuses its
+	// tape for the next batch, must give the doc a tape of its own.
+	p.tapeShared = true
+	if v := p.tapeScope; v != nil {
+		v.noteTapeAlias(m, doc, sourceBase)
 	}
 
 	// Store performs a typed descriptor assignment so the doc write barrier fires.

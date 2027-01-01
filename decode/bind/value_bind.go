@@ -164,6 +164,33 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 	p.src = doc.Src
 
 	m := (*ndec.BindMachine)(unsafe.Pointer(unsafe.SliceData(p.machine)))
+	allocABI := &m.Alloc
+	cursor := m.CursorPair()
+	strArena := doc.StrArena
+
+	// The cleanup is registered ahead of the borrows it undoes, so the size
+	// rejections below run it too.
+	p.tapeShared = false
+	committed := false
+	defer func() {
+		if !committed {
+			p.sealFailedTape(m)
+		}
+		// The release may drop the only root of a padded tape copy.
+		m.DropTapeViews(p.structural)
+		p.alloc.Release() // Publish native writes, then stage reusable backings.
+		// Clear borrowed ABI pointers before the machine is reused. KeepAlive
+		// preserves their Go owners through the final stores.
+		p.src = nil
+		m.Ctx.RootDst = nil
+		m.Ctx.Src = nil
+		allocABI.StrArena = nil
+		p.setDoc(m, nil)
+		runtime.KeepAlive(rootDst)
+		runtime.KeepAlive(doc.Tape)
+		runtime.KeepAlive(doc.Src)
+		runtime.KeepAlive(strArena)
+	}()
 
 	// RootDst is the caller's output. Src preserves the input document's source
 	// coordinate space for nested Value descriptors; both are borrowed for the
@@ -171,19 +198,18 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 	// merged-tape words.
 	p.setCallCtx(m, unsafe.SliceData(doc.Src), uint64(len(doc.Src)), rootDst, 0, uint32(desc.Mode))
 
-	allocABI := &m.Alloc
-
 	// Native reads string and numeric text from the published StrArena extent.
 	// Its length is the generation boundary and first writable offset.
 	published := len(doc.StrArena)
-	strArena := doc.StrArena
 	if p.tt.TapeBindMayAppendStrings {
 		// Copy the published extent because spare capacity remains producer-owned.
 		appendBound, ok := tapeBindStringAppendBound(v)
-		if !ok || appendBound > int(^uint(0)>>1)-published-64 {
+		// A nested host copies the same string again on each level.
+		copies := p.tt.TapeBindStrCopies
+		if !ok || appendBound > (int(^uint(0)>>1)-published-64)/copies {
 			return fmt.Errorf("vjson: input too large: string arena bound overflows int")
 		}
-		owned := make([]byte, published, published+appendBound+64)
+		owned := make([]byte, published, published+copies*appendBound+64)
 		copy(owned, strArena)
 		strArena = owned
 	}
@@ -212,7 +238,6 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 
 	// The ABI cursor pair is interpreted as tape pointers during the native
 	// walk.
-	cursor := m.CursorPair()
 	cursor[0] = tapeRoot // First word of the selected Value.
 	cursor[1] = tapeEnd  // One past the selected Value.
 
@@ -237,6 +262,8 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 			tapeNeed = (5*len(doc.Tape) + 1) / 2
 		}
 	}
+	// A host inside a case collects from the scratch tape again.
+	tapeNeed += (p.tt.TapeLevels - 1) * ((3*len(doc.Tape) + 1) / 2)
 	if err := syncTapeArena(alloc, allocABI, tapeNeed); err != nil {
 		return err
 	}
@@ -245,9 +272,9 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 	// tape and clears the pooled ABI field for other target graphs.
 	var valueDoc *valueabi.Doc
 	if p.tt.HasValueField {
-		valueDoc = syncDoc(allocABI)
+		valueDoc = p.newDoc(m)
 	} else {
-		allocABI.ValueDoc = nil
+		p.setDoc(m, nil)
 	}
 
 	// Reset the deferred and map staging cursors. Slot-class bump cursors retain
@@ -260,24 +287,6 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 	// Tape words stand in for document size on this path: the source text is
 	// already consumed, and tape length is what scales with the bound graph.
 	p.alloc.NoteParsedBytes(len(doc.Tape) * 8)
-
-	defer func() {
-		p.alloc.Release() // Publish native writes, then stage reusable backings.
-		// Clear borrowed ABI pointers before the machine is reused. KeepAlive
-		// preserves their Go owners through the final stores.
-		p.src = nil
-		m.Ctx.RootDst = nil
-		m.Ctx.Src = nil
-		allocABI.StrArena = nil
-		allocABI.ValueTape = nil
-		allocABI.ValueDoc = nil
-		cursor[0] = nil
-		cursor[1] = nil
-		runtime.KeepAlive(rootDst)
-		runtime.KeepAlive(doc.Tape)
-		runtime.KeepAlive(doc.Src)
-		runtime.KeepAlive(strArena)
-	}()
 
 	if err := p.driveRoot(m); err != nil {
 		return err
@@ -294,5 +303,6 @@ func (p *Parser) unmarshalValue(v value.Value, desc *valueabi.Descriptor, rootDs
 		valueDoc.Tape = alloc.TapeArena[:m.Alloc.TapeUsed]
 		alloc.CommitTapeArena(int(m.Alloc.TapeUsed))
 	}
+	committed = true
 	return nil
 }

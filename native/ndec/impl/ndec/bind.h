@@ -656,7 +656,7 @@ object_field_key: {
   }
 #endif
   const uint8_t *key = SRC_ADVANCE_PTR();
-  if (UNLIKELY(*key != '"')) BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, (uint32_t)(key - src));
+  if (UNLIKELY(*key != '"')) BIND_YIELD_ERR_OFF_VALUE(m, (uint32_t)(key - src));
   const BindField *first_field = (const BindField *)cur_type.child;
   int fidx;
   {
@@ -677,7 +677,7 @@ object_field_key: {
 #endif
     {
       uint32_t klen, bp;
-      int32_t st = ndec_str_parse_zc_scan(key + 1, &klen, &bp, 0);
+      int32_t st = ndec_str_parse_zc_scan(key + 1, &klen, &bp, 0, 0);
       if (LIKELY(st == 1)) {
         ndec_lookup_key lkey = {(const char *)(key + 1), (size_t)klen};
         fidx                 = ndec_lookup_find(lk, lkey);
@@ -828,6 +828,8 @@ object_field_value: {
 
     if (ch == 'n') {
       if (bind_validate_atom(SRC_PTR(), 'n') < 0) BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+      BIND_FLUSH_OVERWRITTEN(m, body, child_type, BIND_PHASE_OBJECT_FIELD_VALUE,
+                             m->c.stash.field_value.field = (uint8_t *)cur_struct_field);
       SRC_ADVANCE();
       BIND_NULL_ZERO(body, m, child_type);
       goto object_continue;
@@ -846,7 +848,7 @@ object_field_value: {
          * through str_arena. */
         if (m->b.ctx.opt_flags & BIND_OPT_ZERO_COPY_STR) {
           uint32_t zbp;
-          int32_t zst = ndec_str_parse_zc_scan(SRC_PTR() + 1, &qn, &zbp, 0);
+          int32_t zst = ndec_str_parse_zc_scan(SRC_PTR() + 1, &qn, &zbp, 0, 0);
           if (zst == 1) {
             qd = SRC_PTR() + 1;
             goto quoted_body;
@@ -879,6 +881,8 @@ object_field_value: {
   case BIND_KIND_ARRAY:
   case BIND_KIND_STREAM:
     if (ch != '[') BIND_TYPE_MISMATCH_SKIP(m, SRC_POS(), child_type);
+    BIND_FLUSH_OVERWRITTEN(m, body, child_type, BIND_PHASE_OBJECT_FIELD_VALUE,
+                           m->c.stash.field_value.field = (uint8_t *)cur_struct_field);
 
     if (bind_push_struct(frames, &depth, cur_dst, cur_type, cur_count, cur_aux))
       BIND_YIELD_ERR_NO_POS(m, BIND_ERR_DEPTH, 0);
@@ -945,7 +949,7 @@ object_continue: {
     if (UNLIKELY(depth > 0)) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
     goto document_end;
   }
-  BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+  BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());
 }
 
 /* Phase2 classifies the merged tape after the discriminator is bound. The host
@@ -1363,6 +1367,9 @@ array_value: {
    * STREAM_SKIP. A non-final window end yields before cur_count and cur_aux
    * advance, so the element slot is committed exactly once across the yield. */
 array_value_bind_body: {
+  /* A yield that replays the element from ARRAY_VALUE gives its slot back. */
+#define ARRAY_VALUE_UNDO()                                                                                        \
+  (cur_count--, cur_aux = (uint8_t *)cur_aux - cur_type.u.slice.child_size)
   BIND_INPUT_PHASE_EXPECT(BIND_PHASE_ARRAY_VALUE_BEGIN);
   BIND_INPUT_EOF_CHECK(m);
   uint8_t *body              = cur_aux;
@@ -1395,6 +1402,7 @@ array_value_bind_body: {
 
     if (ch == 'n') {
       if (bind_validate_atom(SRC_PTR(), 'n') < 0) BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+      BIND_FLUSH_OVERWRITTEN(m, body, child_type, BIND_PHASE_ARRAY_VALUE, ARRAY_VALUE_UNDO());
       SRC_ADVANCE();
       /* Null clears the element slot's reference-like shapes, as the object
        * field and map value paths do. The chain resolver skipped null, so
@@ -1420,6 +1428,7 @@ array_value_bind_body: {
   case BIND_KIND_SLICE:
   case BIND_KIND_ARRAY:
     if (ch != '[') BIND_ELEM_TYPE_MISMATCH(m, SRC_POS(), child_type);
+    BIND_FLUSH_OVERWRITTEN(m, body, child_type, BIND_PHASE_ARRAY_VALUE, ARRAY_VALUE_UNDO());
     /* Save elem_idx + 1 as the parent's live count before descending. */
     if (bind_push_array_or_slice(frames, &depth, cur_dst, cur_type, cur_count, cur_aux))
       BIND_YIELD_ERR_NO_POS(m, BIND_ERR_DEPTH, 0);
@@ -1435,6 +1444,7 @@ array_value_bind_body: {
   }
   BIND_ERR_VALUE_OR_EOF(m, SRC_POS());
 }
+#undef ARRAY_VALUE_UNDO
 }
 
 array_continue: {
@@ -1490,7 +1500,7 @@ array_continue: {
     if (UNLIKELY(depth > 0)) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
     goto document_end;
   }
-  BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+  BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());
 }
 
 json_value_done:
@@ -1588,6 +1598,12 @@ map_first:
     bind_pop(frames, &depth, &cur_dst, &cur_type, &cur_count, &cur_aux);
     goto json_value_done;
   }
+  /* A refill may add no token, by white space alone or an empty read. The '}'
+   * is then still to come, and map_key would resume where it is an error. */
+  if (UNLIKELY(SRC_EOF()) && !m->window_final) {
+    NDEC_SET_INPUT_PHASE(BIND_PHASE_MAP_FIRST);
+    BIND_INPUT_EOF_YIELD(m);
+  }
   goto map_key;
 #endif
 
@@ -1623,7 +1639,7 @@ map_key: {
   }
 #endif
   const uint8_t *key = SRC_ADVANCE_PTR();
-  if (*key != '"') BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, (uint32_t)(key - src));
+  if (*key != '"') BIND_YIELD_ERR_OFF_VALUE(m, (uint32_t)(key - src));
   /* Reserve the slot only after the key structural is confirmed, so an input
    * yield at the window edge replays map_key without double reservation. */
   map_region->next_entry_off = next_entry_off + stride;
@@ -1810,7 +1826,7 @@ map_continue_input:
     if (UNLIKELY(depth > 0)) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
     goto document_end;
   }
-  BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+  BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());
 }
 
 /* FLUSH_MAP may relocate the live region, so resume reloads cur_aux from its frame. */
@@ -2040,7 +2056,7 @@ vs_after:
     if (vs_c == ',') goto vs_key;
     if (vs_c == '}') goto vs_close;
   }
-  BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+  BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());
 vs_key_or_close:
   VS_NEED(VSKIP_KEY_OR_CLOSE);
   if (SRC_PEEK() == '}') {
@@ -2051,12 +2067,12 @@ vs_key:
   VS_NEED(VSKIP_KEY);
   vs_pos = SRC_POS();
   if (src[vs_pos] != '"' || UNLIKELY(!bind_skip_string_ok(src + vs_pos + 1)))
-    BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, vs_pos);
+    BIND_YIELD_ERR_OFF_VALUE(m, vs_pos);
   SRC_ADVANCE();
 vs_colon:
   VS_NEED(VSKIP_COLON);
   vs_pos = SRC_POS();
-  if (SRC_ADVANCE_CHAR() != ':') BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, vs_pos);
+  if (SRC_ADVANCE_CHAR() != ':') BIND_YIELD_ERR_OFF_VALUE(m, vs_pos);
   goto vs_value;
 vs_close:
   vs_sd--;
@@ -2072,7 +2088,6 @@ vs_eof:
     m->skip_depth = VSKIP_PACK(vs_sd, vs_st, vs_cont);
     BIND_INPUT_EOF_YIELD(m);
   }
-  if (vs_st == VSKIP_COLON) BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
   BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
 #undef VS_NEED
 }
@@ -2247,7 +2262,7 @@ deferred_value: {
   rec->kind            = deferred_ct->kind;
   uint32_t zlen, zbp;
   int32_t zst =
-      (m->b.ctx.opt_flags & BIND_OPT_ZERO_COPY_STR) ? ndec_str_parse_zc_scan(SRC_PTR() + 1, &zlen, &zbp, 0) : 0;
+      (m->b.ctx.opt_flags & BIND_OPT_ZERO_COPY_STR) ? ndec_str_parse_zc_scan(SRC_PTR() + 1, &zlen, &zbp, 0, 0) : 0;
   if (zst == 1) {
     uint32_t body_off = (uint32_t)(SRC_PTR() + 1 - src);
     rec->backing      = BIND_RECORD_BACKING_SOURCE;
@@ -2497,11 +2512,17 @@ vd_obj_key: {
   }
 #endif
   const uint8_t *key = SRC_ADVANCE_PTR();
-  if (*key != '"') BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, (uint32_t)(key - src));
+  if (*key != '"') {
+    if (SRC_AT_END(key - src)) BIND_YIELD_ERR(m, BIND_ERR_EOF, (uint32_t)(key - src));
+    BIND_YIELD_ERR_OFF_VALUE(m, (uint32_t)(key - src));
+  }
   if (bind_emit_string_copy(vd_str_arena, &vd_str_p, &vd_tape_p, key))
     BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, (uint32_t)(key - src));
   uint32_t colon_pos = SRC_POS();
-  if (SRC_ADVANCE_CHAR() != ':') BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, colon_pos);
+  if (SRC_ADVANCE_CHAR() != ':') {
+    if (SRC_AT_END(colon_pos)) BIND_YIELD_ERR(m, BIND_ERR_EOF, colon_pos);
+    BIND_YIELD_ERR_OFF_VALUE(m, colon_pos);
+  }
   goto vd_elem;
 }
 
@@ -2517,7 +2538,8 @@ vd_obj_continue: {
                             &vd_cur_tape_index, vd_tape_base);
     goto vd_scope_end;
   }
-  BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+  if (ch == 0x20) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
+  BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());
 }
 
 vd_arr_continue: {
@@ -2532,7 +2554,8 @@ vd_arr_continue: {
                             &vd_cur_tape_index, vd_tape_base);
     goto vd_scope_end;
   }
-  BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
+  if (ch == 0x20) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
+  BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());
 }
 
 vd_scope_end: {
@@ -2543,6 +2566,7 @@ vd_scope_end: {
 
 vd_primitive_error:
   cursor.idx--;
+  if (SRC_EOF()) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());
   BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());
 
 /* vd_close commits the shared string cursor and dispatches by lifecycle.
@@ -4053,6 +4077,7 @@ t_document_end: {
 #undef SRC_POS
 #undef SRC_PREV_POS
 #undef SRC_EOF
+#undef SRC_AT_END
 #undef SRC_ADVANCE_PTR
 #undef SRC_ADVANCE_CHAR
 #undef SRC_ADVANCE
@@ -4061,6 +4086,7 @@ t_document_end: {
 #undef BIND_YIELD
 #undef BIND_YIELD_ERR
 #undef BIND_YIELD_ERR_NO_POS
+#undef BIND_YIELD_ERR_OFF_VALUE
 #undef BIND_ERROR_PAYLOAD
 #undef BIND_ERROR_NO_POS
 #undef BIND_MAP_OPEN

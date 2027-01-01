@@ -12,7 +12,7 @@
 // $0 frame keeps the stack layout identical to a direct jump into the blob,
 // so the nosplit chain stack-check budget is unchanged.
 //
-// stackReserve commits Go stack headroom for the deeper bind entries; the
+// stackReserve commits Go stack headroom for the deeper entries; the
 // canonical blob runs the same frames on every OS, so one budget (developed
 // against the linux chain) serves every consumer.
 

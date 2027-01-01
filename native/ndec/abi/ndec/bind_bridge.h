@@ -612,6 +612,9 @@ enum {
   BIND_ERR_UNSETTABLE_EMBED = 41,
 };
 
+/* Detail of a BIND_ERR_SYNTAX at a token that stands where no value is due. */
+#define BIND_SYNTAX_OFF_VALUE 0xFFFFFFFFu
+
 /*
  * Go initializes this 72-byte input view before entry and keeps every referenced
  * object alive through all yields until the parse completes.

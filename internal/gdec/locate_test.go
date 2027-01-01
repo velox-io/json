@@ -95,3 +95,27 @@ func TestCheckAtAgreesWithCheck(t *testing.T) {
 		}
 	}
 }
+
+// TestLocateUnclosedString checks that a byte the mode rejects outranks the
+// missing close behind it, and that a sequence the end cuts is truncation.
+func TestLocateUnclosedString(t *testing.T) {
+	for _, c := range []struct {
+		doc  string
+		mode ScanMode
+		off  int
+		eof  bool
+	}{
+		{"\"x\x01y", ScanLax, 4, true},
+		{"\"x\x01y", ScanCtl, 2, false},
+		{"\"x\xffy", ScanStrict, 2, false},
+		{"\"x\xe2\x82", ScanStrict, 4, true},
+		{"\"x\xe2\x82", ScanCtl, 4, true},
+	} {
+		if off, eof, ok := Locate([]byte(c.doc), c.mode); off != c.off || eof != c.eof || !ok {
+			t.Errorf("Locate(%q, %v) = %d %v %v, want %d %v", c.doc, c.mode, off, eof, ok, c.off, c.eof)
+		}
+		if off, eof, ok := CheckAt([]byte(c.doc), c.mode); off != c.off || eof != c.eof || !ok {
+			t.Errorf("CheckAt(%q, %v) = %d %v %v, want %d %v", c.doc, c.mode, off, eof, ok, c.off, c.eof)
+		}
+	}
+}

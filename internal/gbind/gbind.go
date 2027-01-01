@@ -197,12 +197,15 @@ func Bind(pl *Plan, h Host, in *Input, dst unsafe.Pointer) (settled bool, err er
 	}
 	c.scratch = &st.scratch
 	c.a = in.Alloc
+	// Decoding writes at most the source bytes. A copy past that spills to a
+	// backing of its own (binder.alloc), so it needs no reserve.
+	need := len(in.Src) + vbind.StrArenaTail
 	if c.tt.HasStreamField {
 		// Stream scopes carve from their own views, so the root reserves
 		// the input bound alone.
-		c.a.EnsureStrArenaExact(len(in.Src))
+		c.a.EnsureStrArenaExact(need)
 	} else {
-		c.a.EnsureStrArena(len(in.Src))
+		c.a.EnsureStrArena(len(in.Src), need)
 	}
 	c.strs = c.a.StrArena
 	defer c.release()

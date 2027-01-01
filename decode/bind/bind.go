@@ -3,9 +3,11 @@
 package bind
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"runtime"
 	"sync"
@@ -285,8 +287,23 @@ type Parser struct {
 	// driveRoot resets it.
 	failed deferredErrs
 
+	// recordTargets roots the targets of the staged deferred records, by
+	// record index; recordsRooted counts them. runNative documents why.
+	recordTargets [vbind.DeferredDrainRecords]unsafe.Pointer
+	recordsRooted int
+
 	// streamScopes is the stack of active stream scopes.
 	streamScopes []streamScopeEntry
+
+	// tapeScope is the innermost stream scope with a tape arena view, or nil.
+	tapeScope *scopeViews
+
+	// tapeShared reports that the destination of the current drive holds a Value
+	// whose doc already points into the tape arena.
+	tapeShared bool
+
+	// doc roots what the machine's ValueDoc slot names; see setDoc.
+	doc *valueabi.Doc
 
 	// src is the source of the active contiguous drive: the padded document
 	// for an unmarshal call, or the walked document's source for a tape-bind
@@ -300,6 +317,9 @@ type Parser struct {
 	// Nil when the source is a sliding window or a tape walk's document.
 	pathSrc  []byte
 	pathBase uint64
+	// pathEnds reports that the input ends with pathSrc, so a value cut off
+	// there is truncated.
+	pathEnds bool
 
 	// aliasSrc is the caller-owned original this call's zero-copy aliases
 	// reference when src is an internal copy of it. It is also the GC root
@@ -620,8 +640,8 @@ func syncStructural(m *ndec.BindMachine, structural *[]uint32, srcLen int) {
 // syncStrArena ensures the string arena has room for this parse and syncs
 // the writable view's base/cap into the Alloc ABI view. The arena is pooled
 // on the Allocator, cursor is amortized across parses.
-func syncStrArena(alloc *vbind.Allocator, allocABI *ndec.BindAllocator, srcLen int) {
-	alloc.EnsureStrArena(srcLen)
+func syncStrArena(alloc *vbind.Allocator, allocABI *ndec.BindAllocator, srcLen, need int) {
+	alloc.EnsureStrArena(srcLen, need)
 	allocABI.StrArena = (*byte)(unsafe.SliceData(alloc.StrArena))
 	allocABI.StrArenaCap = uint64(cap(alloc.StrArena))
 }
@@ -634,13 +654,24 @@ func (p *Parser) scanMode() gdec.ScanMode {
 	return gdec.ScanLax
 }
 
-// walkCompleted reports whether err is a recorded type mismatch the walk
-// carried to the document end. Every value after the mismatch was bound, so
-// the staged map entries and deferred records are whole, and the destination
-// completes as best it can, like encoding/json.
+// walkCompleted reports whether err is a type mismatch of a walk that ended.
+// A walk that recorded the mismatch and carried on bound every later value, so
+// its staged map entries and deferred records are whole, and the destination
+// completes as best it can, like encoding/json. A walk that aborted on the
+// mismatch matches as well, and its staged hooks run
+// (TestFuzzFindingHooksRunBeforeFailure). walkConsumed tells the two apart.
 func walkCompleted(m *ndec.BindMachine, err error) bool {
 	var ute *UnmarshalTypeError
 	return m.Core.Phase == ndec.BindPhaseDocumentEnd && errors.As(err, &ute)
+}
+
+// walkConsumed reports whether the ended walk consumed the whole root value,
+// which leaves the cursor at the next one. An abort ends at the same phase, but
+// inside a container or without a recorded mismatch: every root that records
+// one skips on to its end.
+func walkConsumed(m *ndec.BindMachine) bool {
+	return m.Core.Phase == ndec.BindPhaseDocumentEnd && m.Core.Depth == 0 &&
+		(m.Yield.PendingAction == ndec.BindYieldNone || m.Core.FirstErrorKind != 0)
 }
 
 // settleAfterWalkError publishes the staged entries of a completed walk that
@@ -651,40 +682,108 @@ func (p *Parser) settleAfterWalkError(m *ndec.BindMachine, err error) {
 	}
 }
 
-// sealFailedStrArena advances past bytes written before failure. Caller-visible
-// values may already reference them, so later calls begin after that extent.
-func sealFailedStrArena(alloc *vbind.Allocator, m *ndec.BindMachine) {
-	if used := m.Core.StrUsed; used <= uint64(cap(alloc.StrArena)) {
-		alloc.CommitStrArena(int(used))
+// sealFailedArenas advances past what a failed parse wrote and caller-visible
+// values may already reference, so later calls begin after that extent.
+func (p *Parser) sealFailedArenas(m *ndec.BindMachine) {
+	if used := m.Core.StrUsed; used <= uint64(cap(p.alloc.StrArena)) {
+		p.alloc.CommitStrArena(int(used))
 	}
+	p.sealFailedTape(m)
+}
+
+// sealFailedTape keeps the tape words of a failed parse when a Value in the
+// destination reads them. Every other doc publishes only on success.
+func (p *Parser) sealFailedTape(m *ndec.BindMachine) {
+	if used := m.Alloc.TapeUsed; p.tapeShared && used <= uint64(cap(p.alloc.TapeArena)) {
+		p.alloc.CommitTapeArena(int(used))
+	}
+	p.tapeShared = false
 }
 
 // maxSeamDistance is the 31-bit word distance encoded by each seam field. It
-// must match TAPE_SEAM_MASK in the native tape ABI and seamMask in value.
-const maxSeamDistance = 0x7FFFFFFF
+// must match TAPE_SEAM_MASK in the native tape ABI and seamMask in value. It is
+// a variable only so tests can reach the limit without gigabytes of input.
+var maxSeamDistance = 0x7FFFFFFF
+
+// checkTapeWords rejects a tape need no seam could span. Callers check before
+// growing, so a rejected input leaves the pooled arena as it was.
+func checkTapeWords(words int) error {
+	if words > maxSeamDistance {
+		return fmt.Errorf("vjson: input too large: a %d-word tape arena exceeds the %d-word seam distance limit",
+			words, maxSeamDistance)
+	}
+	return nil
+}
+
+// checkStrBound rejects a string arena whose offsets would not fit the 32 bits
+// a tape word gives them.
+func checkStrBound(bound int) error {
+	if uint64(bound) > maxStrOffset {
+		return fmt.Errorf("vjson: input too large: a %d-byte string arena exceeds the %d-byte offset limit",
+			bound, maxStrOffset)
+	}
+	return nil
+}
+
+// storesStrOffsets reports whether binding this tree keeps 32-bit string arena
+// offsets: in tape words, or in the records of TextUnmarshaler and base64
+// []byte values. Other trees store pointers and may stream longer values. It
+// scans the types, so callers ask only once a bound is past the limit.
+func (p *Parser) storesStrOffsets() bool {
+	if p.tt.HasValueField || p.tt.HasPolyField {
+		return true
+	}
+	for i := range p.tt.Types {
+		t := &p.tt.Types[i]
+		switch t.Kind {
+		case vbind.KindTextUnmarshaler:
+			return true
+		case vbind.KindSlice:
+			if p.tt.Types[t.ChildIndex(&p.tt.Types[0])].Kind == vbind.KindUint8 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maxStrOffset is a variable only so tests can reach it without gigabytes of
+// input.
+var maxStrOffset uint64 = math.MaxUint32
 
 // syncTapeArena installs a fresh ABI view with TapeUsed reset. Its capacity is
 // limited to the 31-bit seam distance so unchecked seam writes remain
 // representable.
+//
+// Native compares TapeArenaCap with the bound its scan measures, which covers
+// one level of merged tapes. The view therefore reports the share of one level.
 func syncTapeArena(alloc *vbind.Allocator, allocABI *ndec.BindAllocator, words int) error {
-	alloc.EnsureTapeArena(words)
-	if n := cap(alloc.TapeArena); n > maxSeamDistance {
-		return fmt.Errorf("vjson: input too large: a %d-word tape arena exceeds the %d-word seam distance limit",
-			n, maxSeamDistance)
+	if err := checkTapeWords(words); err != nil {
+		return err
 	}
+	alloc.EnsureTapeArena(words, maxSeamDistance)
 	allocABI.TapeArena = (*uint64)(unsafe.SliceData(alloc.TapeArena))
-	allocABI.TapeArenaCap = uint64(cap(alloc.TapeArena))
+	allocABI.TapeArenaCap = uint64(cap(alloc.TapeArena) / alloc.Tree.TapeLevels)
 	allocABI.TapeUsed = 0
 	return nil
 }
 
-// syncDoc installs the Doc pointer native writes into each Value descriptor.
+// newDoc installs a fresh Doc that native writes into each Value descriptor.
 // publishDoc fills its arena views after native determines their extents. Those
 // views retain the same bases used to encode tape and string offsets.
-func syncDoc(allocABI *ndec.BindAllocator) *valueabi.Doc {
+func (p *Parser) newDoc(m *ndec.BindMachine) *valueabi.Doc {
 	doc := &valueabi.Doc{}
-	allocABI.ValueDoc = unsafe.Pointer(doc)
+	p.setDoc(m, doc)
 	return doc
+}
+
+// setDoc is the only writer of m.Alloc.ValueDoc. The store hands the pointer it
+// replaces to the write barrier, and the machine is noscan, so p.doc has to root
+// that doc until the slot has let go of it: a document that binds no Value
+// leaves the doc with no other reference.
+func (p *Parser) setDoc(m *ndec.BindMachine, doc *valueabi.Doc) {
+	m.Alloc.ValueDoc = unsafe.Pointer(doc)
+	p.doc = doc
 }
 
 // publishDoc exposes the source and arena extents whose bases native encoded.
@@ -736,14 +835,46 @@ func (p *Parser) unmarshalPadded(src []byte, rootDst unsafe.Pointer, aliasSrc []
 	}
 	srcLen := len(src)
 	p.src = src
-	p.pathSrc, p.pathBase = src, 0
+	p.pathSrc, p.pathBase, p.pathEnds = src, 0, true
 	p.aliasSrc = aliasSrc
 
 	m := (*ndec.BindMachine)(unsafe.Pointer(unsafe.SliceData(p.machine)))
+	alloc := p.alloc
+	allocABI := &m.Alloc
 	m.Core.Phase = 0 // Select the native root bootstrap phase.
+	// The cleanup below seals the string arena up to StrUsed, so the previous
+	// call's extent and its shared tape must be gone before any exit can run it.
+	m.Core.StrUsed = 0
+	p.tapeShared = false
+
+	// committed flips once the arenas advance past this parse's output. Every
+	// other exit, an error or a panic escaping a user hook, seals the string
+	// bytes already written: destination strings may reference them. The
+	// cleanup is registered ahead of the first borrow it undoes.
+	committed := false
+	defer func() {
+		if !committed {
+			p.sealFailedArenas(m)
+		}
+		p.dropRecordTargets()
+		m.DropTapeViews(p.structural)
+		alloc.Release() // Publish native writes, then stage reusable backings.
+		// Clear borrowed ABI pointers before the machine is reused. KeepAlive
+		// preserves their Go owners through the final stores.
+		p.src = nil
+		p.pathSrc = nil
+		p.aliasSrc = nil
+		m.DropWindowView()
+		m.Ctx.RootDst = nil
+		p.setDoc(m, nil)
+		runtime.KeepAlive(rootDst) // Preserve ownership through ABI pointer clearing.
+		runtime.KeepAlive(src)
+		runtime.KeepAlive(aliasSrc) // Roots the zero-copy aliased backing.
+	}()
 
 	// Each call starts with an empty stream scope stack.
 	p.streamScopes = p.streamScopes[:0]
+	p.tapeScope, p.tapeShared = nil, false
 
 	// A copied drive is byte-identical to the caller-owned original over
 	// [0, srcLen), so the alias delta rebases every zero-copy alias from the
@@ -756,23 +887,25 @@ func (p *Parser) unmarshalPadded(src []byte, rootDst unsafe.Pointer, aliasSrc []
 	// Src and RootDst are borrowed for the native call.
 	p.setCallCtx(m, unsafe.SliceData(src), uint64(srcLen), rootDst, aliasDelta, 0)
 
-	alloc := p.alloc
-	allocABI := &m.Alloc
-
 	// Align the real allocator (alloc) with the machine's ABI view (allocABI):
 	// each field below mirrors allocator-owned state into the C-visible struct.
+	// Structural indexes are 32-bit source offsets and never exceed this bound,
+	// so the check covers them as well.
+	strNeed := p.tt.StrArenaBound(srcLen)
+	if err := checkStrBound(strNeed); err != nil {
+		return err
+	}
 	syncStructural(m, &p.structural, srcLen)
 	if p.tt.HasStreamField {
 		// Scoped views bound stream content; level zero backs root content
 		// alone but still needs the full input bound until the first scope.
-		alloc.EnsureStrArenaExact(srcLen)
+		alloc.EnsureStrArenaExact(strNeed)
 		allocABI.StrArena = (*byte)(unsafe.SliceData(alloc.StrArena))
 		allocABI.StrArenaCap = uint64(cap(alloc.StrArena))
 	} else {
-		syncStrArena(alloc, allocABI, srcLen)
+		syncStrArena(alloc, allocABI, srcLen, strNeed)
 	}
 	allocABI.StrGenStart = 0
-	m.Core.StrUsed = 0
 
 	var valueDoc *valueabi.Doc
 	tape := p.tt.HasValueField || p.tt.HasPolyField
@@ -786,7 +919,7 @@ func (p *Parser) unmarshalPadded(src []byte, rootDst unsafe.Pointer, aliasSrc []
 		allocABI.TapeArena = nil
 		allocABI.TapeArenaCap = 0
 		allocABI.TapeUsed = 0
-		allocABI.ValueDoc = nil
+		p.setDoc(m, nil)
 	}
 
 	resetDrainCursors(allocABI)
@@ -794,28 +927,6 @@ func (p *Parser) unmarshalPadded(src []byte, rootDst unsafe.Pointer, aliasSrc []
 	// The detach budget is charged in document bytes: this parse's output is
 	// what a retained backing link would pin live.
 	alloc.NoteParsedBytes(srcLen)
-
-	// committed flips once the arenas advance past this parse's output. Every
-	// other exit, an error or a panic escaping a user hook, seals the string
-	// bytes already written: destination strings may reference them.
-	committed := false
-	defer func() {
-		if !committed {
-			sealFailedStrArena(alloc, m)
-		}
-		alloc.Release() // Publish native writes, then stage reusable backings.
-		// Clear borrowed ABI pointers before the machine is reused. KeepAlive
-		// preserves their Go owners through the final stores.
-		p.src = nil
-		p.pathSrc = nil
-		p.aliasSrc = nil
-		m.DropWindowView()
-		m.Ctx.RootDst = nil
-		allocABI.ValueDoc = nil
-		runtime.KeepAlive(rootDst) // Preserve ownership through ABI pointer clearing.
-		runtime.KeepAlive(src)
-		runtime.KeepAlive(aliasSrc) // Roots the zero-copy aliased backing.
-	}()
 
 	if err := p.driveRoot(m); err != nil {
 		p.settleAfterWalkError(m, err)
@@ -840,6 +951,21 @@ func (p *Parser) unmarshalPadded(src []byte, rootDst unsafe.Pointer, aliasSrc []
 	return nil
 }
 
+// scanBoundFits reports whether the tape bound native measures for src fits the
+// 32 bits it is summed in; a wrapped bound would undersize the arena. The sum
+// charges a structural character up to 7/2 words, the scalar next to it two,
+// and a quote half a word.
+func scanBoundFits(src []byte) bool {
+	if uint64(len(src)) <= math.MaxUint32/4 {
+		return true
+	}
+	ops := 1
+	for _, c := range []byte("{}[]:,") {
+		ops += bytes.Count(src, []byte{c})
+	}
+	return uint64(ops)*11/2+uint64(bytes.Count(src, []byte{'"'}))/2 <= math.MaxUint32
+}
+
 // syncTapeDrive sizes and installs the tape arena for a contiguous drive over
 // a tree that routes through the tape. It returns the doc to publish when the
 // tree holds a Value field, and nil otherwise.
@@ -849,9 +975,14 @@ func (p *Parser) syncTapeDrive(m *ndec.BindMachine, srcLen int) (*valueabi.Doc, 
 	// The native scan computes the tape bound before writing. Go supplies an
 	// initial guess and grows to TapeNeed on a BindYieldTapeArena yield.
 	// TAPE_DUAL includes the split-tape surcharge in the scan bound.
-	m.Ctx.OptFlags |= ndec.BindOptSizeTape
-	if p.tt.HasSplitTape {
-		m.Ctx.OptFlags |= ndec.BindOptTapeDual
+	// Every bound below covers one level of merged tapes.
+	levels := p.tt.TapeLevels
+	measured := scanBoundFits(p.src)
+	if measured {
+		m.Ctx.OptFlags |= ndec.BindOptSizeTape
+		if p.tt.HasSplitTape {
+			m.Ctx.OptFlags |= ndec.BindOptTapeDual
+		}
 	}
 	ceiling := srcLen
 	if p.tt.HasSplitTape {
@@ -863,14 +994,21 @@ func (p *Parser) syncTapeDrive(m *ndec.BindMachine, srcLen int) (*valueabi.Doc, 
 	}
 	ceiling += 3
 	// Native clamps its measured bound to this ceiling before requesting growth.
-	allocABI.TapeNeed = uint32(ceiling)
+	// It saturates, as a wrapped ceiling would undersize the arena.
+	allocABI.TapeNeed = uint32(min(ceiling, math.MaxUint32))
 	// Allocate a bounded initial guess; token-dense input grows to TapeNeed.
 	guess := min(srcLen/8+64, ceiling)
 	// Reuse the completed-scan high-water mark with growth headroom.
 	if hw := alloc.TapeHighWater(); hw > 0 {
 		guess = min(max(guess, hw+hw/4+16), ceiling)
 	}
-	if err := syncTapeArena(alloc, allocABI, guess); err != nil {
+	if measured {
+		// Only the scanned need decides whether the input fits the seam limit.
+		guess = min(guess, maxSeamDistance/levels)
+	} else {
+		guess = ceiling
+	}
+	if err := syncTapeArena(alloc, allocABI, guess*levels); err != nil {
 		return nil, err
 	}
 	// The doc is gated more tightly than the tape arena. A poly field needs the
@@ -879,7 +1017,7 @@ func (p *Parser) syncTapeDrive(m *ndec.BindMachine, srcLen int) (*valueabi.Doc, 
 	// a Value in the destination, and only then is there something to publish a
 	// doc for.
 	if p.tt.HasValueField {
-		return syncDoc(allocABI), nil
+		return p.newDoc(m), nil
 	}
 	return nil, nil
 }
@@ -904,11 +1042,7 @@ func (p *Parser) syncTapeDrive(m *ndec.BindMachine, srcLen int) (*valueabi.Doc, 
 // stream handlers.
 func (p *Parser) driveBind(m *ndec.BindMachine, stop func() bool) error {
 	for {
-		if p.feed != nil {
-			ndec.BindParseStreamRun(unsafe.Pointer(m))
-		} else {
-			ndec.BindParseRun(unsafe.Pointer(m))
-		}
+		p.runNative(m)
 		if stop() {
 			return nil
 		}
@@ -931,11 +1065,7 @@ func (p *Parser) driveBind(m *ndec.BindMachine, stop func() bool) error {
 func (p *Parser) driveRoot(m *ndec.BindMachine) error {
 	p.failed = deferredErrs{}
 	for {
-		if p.feed != nil {
-			ndec.BindParseStreamRun(unsafe.Pointer(m))
-		} else {
-			ndec.BindParseRun(unsafe.Pointer(m))
-		}
+		p.runNative(m)
 		if m.Yield.PendingAction == ndec.BindYieldNone {
 			return nil
 		}
@@ -1008,7 +1138,7 @@ func (p *Parser) serveYield(m *ndec.BindMachine) (done bool, err error) {
 	case ndec.BindYieldTapeArena:
 		// Grow to the scanned bound and resume at BIND_PHASE_ROOT_SCANNED. Tape
 		// writes begin after this yield, and syncTapeArena enforces the seam limit.
-		return false, syncTapeArena(p.alloc, &m.Alloc, int(m.Alloc.TapeNeed))
+		return false, syncTapeArena(p.alloc, &m.Alloc, int(m.Alloc.TapeNeed)*p.tt.TapeLevels)
 	case ndec.BindYieldSliceGrow:
 		if p.alloc.Tree.IsStreamType(m.Yield.Arg0) {
 			return false, p.serveStreamSliceGrow(m)
@@ -1037,7 +1167,15 @@ func (p *Parser) serveYield(m *ndec.BindMachine) (done bool, err error) {
 		// Drain Unmarshaler records first: closure writes must land before
 		// the map drain copies slots into *hmaps.
 		drainDeferredRecords(p, m)
+		used := m.Alloc.MapBufUsed
 		drainAllMapSlots(p, m)
+		// A map open asks because its region does not fit behind MapBufUsed, and
+		// asks again until it does. Only a smaller MapBufUsed can change the
+		// answer. The other flush asks for entries in the current map's region,
+		// which the drain always empties.
+		if mapOpenRetry(m.Core.Phase) && m.Alloc.MapBufUsed >= used {
+			return false, errors.New("bind: map buffer too small for the maps open at once")
+		}
 		return false, nil
 	case ndec.BindYieldFlushUnmarshal:
 		drainDeferredRecords(p, m)

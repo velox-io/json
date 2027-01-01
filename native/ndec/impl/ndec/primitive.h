@@ -359,6 +359,30 @@ INLINE int bind_write_quoted_scalar(uint8_t **str_pp, const uint8_t *data, uint3
     }                                                                                                             \
   } while (0)
 
+/* Whether a staged hook record writes into the n bytes at p. */
+INLINE int bind_record_pending_in(const NdecBindMachine *m, const uint8_t *p, uint64_t n) {
+  const UnmarshalRecord *r   = (const UnmarshalRecord *)m->b.alloc.deferred_drain;
+  const UnmarshalRecord *end = (const UnmarshalRecord *)(m->b.alloc.deferred_drain + m->b.alloc.deferred_drain_used);
+  for (; r < end; r++)
+    if ((uint64_t)((uintptr_t)r->target - (uintptr_t)p) < n) return 1;
+  return 0;
+}
+
+/* A null or array that rewrites slice or array storage must land after the
+ * records an earlier duplicate staged for it: a base64 string for a []byte,
+ * any hook for the elements a fixed array drops. The other deferred kinds stage
+ * null and arrays as well, so their records stay in order by themselves. The
+ * yield replays the value, so UNDO takes back what the site did for it. */
+#define BIND_FLUSH_OVERWRITTEN(m, body, ct, phase, UNDO)                                                          \
+  do {                                                                                                            \
+    if (UNLIKELY((m)->b.alloc.deferred_drain_used > 0) &&                                                         \
+        ((ct)->kind == BIND_KIND_SLICE || (ct)->kind == BIND_KIND_ARRAY) &&                                       \
+        bind_record_pending_in((m), (body), (m)->b.ctx.type_meta[(ct)->type_idx].size)) {                         \
+      UNDO;                                                                                                       \
+      BIND_YIELD(m, BIND_YIELD_FLUSH_UNMARSHAL, 0, 0, (phase));                                                   \
+    }                                                                                                             \
+  } while (0)
+
 /* Installs the type's shared zero-length sentinel, a non-nil empty slice
  * header with no capacity. */
 #define BIND_WRITE_EMPTY_SENTINEL(dst, m, type_idx)                                                               \
@@ -732,6 +756,19 @@ INLINE int bind_number_body_ok(const uint8_t *body) {
     return;                                                                                                       \
   } while (0)
 
+/* A malformed token where no value is due: a key, a colon, or what follows a
+ * value. The detail tells the driver, which reports a value token cut off by
+ * the end of the input as truncation, that this one is not. */
+#define BIND_YIELD_ERR_OFF_VALUE(m, pos)                                                                          \
+  do {                                                                                                            \
+    __BIND_SAVE_LOCALS(m);                                                                                        \
+    (m)->c.phase                      = BIND_PHASE_DOCUMENT_END;                                                  \
+    (m)->b.yield.pending_action       = BIND_YIELD_ERROR;                                                         \
+    (m)->b.yield.first_error_promoted = 0;                                                                        \
+    BIND_ERROR_PAYLOAD((m), BIND_ERR_SYNTAX, BIND_SYNTAX_OFF_VALUE, (pos), NULL);                                 \
+    return;                                                                                                       \
+  } while (0)
+
 #define BIND_YIELD_ERR_NO_POS(m, kind, detail)                                                                    \
   do {                                                                                                            \
     vj_fprintf_stderr("YIELD_ERR %s:%d kind=%d detail=%u\n", __FILE__, __LINE__, (int)(kind),                     \
@@ -789,7 +826,7 @@ INLINE int bind_skip_string_ok(const uint8_t *body) {
 #if NDEC_STR_CHUNK
   ndec_str_mask bs, qt;
   int hi;
-  ndec_str_chunk_scan_noload(body, &bs, &qt, &hi);
+  ndec_str_chunk_scan_noload(body, &bs, &qt, &hi, NULL);
   (void)hi;
   if (((bs - 1) & qt) != 0) return 1;
 #endif
@@ -1266,7 +1303,8 @@ INLINE uint32_t bind_mismatch_end_delta(const NdecBindMachine *m, uint64_t pos) 
 /* Tape tags preserve the JSON number form independently of the target kind.
  * Integer payloads may promote to floats, but TAPE_DOUBLE must not bind to an
  * integer because the direct JSON path rejects fractional or exponent forms for
- * integer targets. TAPE_DOUBLE always carries the source span in str_arena so
+ * integer targets. The exception is -0, a double for its sign alone, whose text
+ * is the only one of two bytes. TAPE_DOUBLE always carries the source span in str_arena so
  * the uncommon float32 target can parse once at binary32 precision. */
 INLINE int tape_bind_write_number(uint8_t kind, uint8_t tag, uint64_t word, uint64_t v, uint8_t *dst,
                                   const uint8_t *str_arena, atof_ctx *atof) {
@@ -1281,6 +1319,11 @@ INLINE int tape_bind_write_number(uint8_t kind, uint8_t tag, uint64_t word, uint
     iv = (int64_t)v;
     dv = (tag == (TAPE_UINT64 >> 56)) ? (double)uv : (double)iv;
   }
+  int is_real = is_double && ((word >> 32) & 0xFFFFFFu) != 2;
+  if (!is_real && is_double) {
+    uv = 0;
+    iv = 0;
+  }
   switch (kind) {
   case BIND_KIND_INT8:
   case BIND_KIND_INT16:
@@ -1289,14 +1332,14 @@ INLINE int tape_bind_write_number(uint8_t kind, uint8_t tag, uint64_t word, uint
   case BIND_KIND_INT:
     /* TAPE_UINT64 carries the values past INT64_MAX, whose iv view wraps
      * negative and would pass every signed range check. */
-    if (is_double || (tag == (TAPE_UINT64 >> 56) && iv < 0)) return -1;
+    if (is_real || (tag == (TAPE_UINT64 >> 56) && iv < 0)) return -1;
     break;
   case BIND_KIND_UINT8:
   case BIND_KIND_UINT16:
   case BIND_KIND_UINT32:
   case BIND_KIND_UINT64:
   case BIND_KIND_UINT:
-    if (is_double) return -1;
+    if (is_real) return -1;
     break;
   default:
     break;

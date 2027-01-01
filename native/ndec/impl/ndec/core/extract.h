@@ -379,11 +379,12 @@ typedef struct NdecWindowScanCtx {
 } NdecWindowScanCtx;
 
 /* Reports whether a delimiter (whitespace or operator or real quote) appears
- * in (q, len). Escaped quotes belong to the token: escape resolution drops
- * them from the quote plane, so they emit no structural. */
+ * in [q, len). Escaped quotes belong to the token: escape resolution drops
+ * them from the quote plane, so they emit no structural. The walk starts at q,
+ * the token's first byte, which may be a backslash itself. */
 INLINE int ndec_window_scalar_terminated(const uint8_t *buf, uint32_t q, uint32_t len) {
   int esc = 0;
-  for (uint32_t i = q + 1; i < len; i++) {
+  for (uint32_t i = q; i < len; i++) {
     uint8_t c = buf[i];
     if (esc) {
       esc = 0;

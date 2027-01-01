@@ -18,6 +18,18 @@ func UnsafeNewArray(typ unsafe.Pointer, n int) unsafe.Pointer //nolint:revive
 //go:nosplit
 func TypedSliceCopy(typ unsafe.Pointer, dstPtr unsafe.Pointer, dstLen int, srcPtr unsafe.Pointer, srcLen int) int
 
+// ProcPin keeps the goroutine on its P and defers preemption until ProcUnpin.
+// The GC changes phase only with the world stopped, so no mark phase starts or
+// ends in between.
+//
+//go:linkname ProcPin runtime.procPin
+//go:nosplit
+func ProcPin() int
+
+//go:linkname ProcUnpin runtime.procUnpin
+//go:nosplit
+func ProcUnpin()
+
 //go:linkname MakeMap runtime.makemap
 func MakeMap(t unsafe.Pointer, hint int, m unsafe.Pointer) unsafe.Pointer
 

@@ -527,6 +527,9 @@ func (b *builder) buildOneVariantTable(hostUT *typ.UniType, hostIdx uint32, si *
 					host, i, caseLabel, c.Target)
 			}
 		}
+		if b.boxesWrongly(typeIdx, c.Target) {
+			return fmt.Errorf("vbind: variant %s field %q case %d (%s) targets %s, %s", host, si.Fields[variantFieldIdx].JSONName, i, caseLabel, c.Target, directCaseAdvice(b.types[typeIdx].Kind, c.Target, isInline))
+		}
 		caseTypeIdx[i] = uint16(typeIdx)
 		if isIface {
 			var itab unsafe.Pointer
@@ -610,4 +613,26 @@ func (b *builder) buildOneVariantTable(hostUT *typ.UniType, hostIdx uint32, si *
 		vdiscField.Flags |= uint32(TagVDisc) | (uint32(polyIdx) << fieldFlagPolyIdxShift)
 	}
 	return nil
+}
+
+// boxesWrongly reports a case type whose interface representation is not the
+// one both binders assume: they store pointer and map kinds in the data word
+// and a pointer to the value for every other kind. Go also stores a struct or
+// array that is one pointer directly, so the caller would take the address of
+// the slot for that pointer.
+func (b *builder) boxesWrongly(typeIdx uint32, target reflect.Type) bool {
+	k := b.types[typeIdx].Kind
+	return typ.IsDirectIface(target) != (k == KindPointer || k == KindMap)
+}
+
+// directCaseAdvice completes the error for a case type boxesWrongly rejects.
+func directCaseAdvice(k Kind, target reflect.Type, isInline bool) string {
+	const why = "which an interface stores as a bare pointer; the binder cannot fill that form"
+	switch {
+	case k == KindUnmarshaler || k == KindTextUnmarshaler:
+		return why + ", and a type with an unmarshal method is not supported as a case"
+	case isInline:
+		return why + ". Add a second field that has a size, such as `_ byte`"
+	}
+	return fmt.Sprintf("%s. Use the pointer type *%s as the case", why, target)
 }

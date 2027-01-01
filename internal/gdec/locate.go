@@ -129,6 +129,10 @@ func locateString(src []byte, i int, mode ScanMode) (end int, eof, bad bool) {
 	close, ok := ScanString(src, body)
 	if !ok {
 		if close >= len(src) {
+			// The end cuts the string off, unless a byte ahead of it is bad.
+			if off, bad := locateBody(src, body, len(src), mode); bad && !cutRune(src, off) {
+				return off, false, true
+			}
 			return len(src), true, true
 		}
 		// A bad escape: name the first byte past the backslash that breaks it.
@@ -142,23 +146,35 @@ func locateString(src []byte, i int, mode ScanMode) (end int, eof, bad bool) {
 		}
 		return k, k >= len(src), true
 	}
-	for k := body; k < close; {
+	if off, bad := locateBody(src, body, close, mode); bad {
+		return off, false, true
+	}
+	return close + 1, false, false
+}
+
+// locateBody returns the first raw control byte or malformed UTF-8 sequence
+// mode rejects in the string body src[k:end].
+func locateBody(src []byte, k, end int, mode ScanMode) (off int, bad bool) {
+	for k < end {
 		c := src[k]
 		switch {
 		case c < 0x20 && mode != ScanLax:
-			return k, false, true
+			return k, true
 		case c >= 0x80 && mode == ScanStrict:
-			r, size := utf8.DecodeRune(src[k:close])
+			r, size := utf8.DecodeRune(src[k:end])
 			if r == utf8.RuneError && size <= 1 {
-				return k, false, true
+				return k, true
 			}
 			k += size
 		default:
 			k++
 		}
 	}
-	return close + 1, false, false
+	return end, false
 }
+
+// cutRune reports whether src ends inside the UTF-8 sequence at off.
+func cutRune(src []byte, off int) bool { return src[off] >= 0x80 && !utf8.FullRune(src[off:]) }
 
 // locateNumber checks the number token at src[i]. It returns the offset
 // past the token, or with bad set the first byte the grammar rejects.
@@ -221,6 +237,9 @@ func CheckAt(src []byte, mode ScanMode) (off int, eof, ok bool) {
 		case c >= 0x80 && mode == ScanStrict:
 			r, size := utf8.DecodeRune(src[i:])
 			if r == utf8.RuneError && size <= 1 {
+				if inStr && cutRune(src, i) {
+					return len(src), true, true
+				}
 				return i, false, true
 			}
 			i += size - 1

@@ -3,7 +3,6 @@ package bind
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"reflect"
 	"runtime"
@@ -14,6 +13,7 @@ import (
 	"github.com/velox-io/json/internal/valueabi"
 	"github.com/velox-io/json/jerr"
 	"github.com/velox-io/json/native/ndec"
+	"github.com/velox-io/json/vbind"
 	"github.com/velox-io/json/vopt"
 )
 
@@ -43,6 +43,11 @@ type feedState struct {
 	zeroReads int
 	scan      ndec.BindWindowScan
 	raw       []byte // raw scratch for deferred values crossing a window edge
+
+	// strStart and tapeStart are the absolute document offsets at which the
+	// current generation of each arena began, zeroing its cursor.
+	strStart  uint64
+	tapeStart uint64
 
 	// doc roots the Value document staged in the machine for the current
 	// value. The machine's ValueDoc field sits in the noscan block, so this
@@ -148,6 +153,15 @@ func (f *feedState) fill() error {
 	return nil
 }
 
+// unmount ends the live mount, dropping the machine's view of a window the
+// caller is about to move or replace.
+func (f *feedState) unmount() {
+	if f.liveFor != nil {
+		f.liveFor.DropWindowView()
+		f.liveFor = nil
+	}
+}
+
 func (f *feedState) src() []byte {
 	return f.win[:f.n]
 }
@@ -162,35 +176,8 @@ func (f *feedState) mountWindow(p *Parser, m *ndec.BindMachine) error {
 	// The cursor pair holds interior pointers into the structural buffer;
 	// syncStructural clears them on regrow and reinstalls the pair below.
 	syncStructural(m, &p.structural, f.n)
-	// String arena growth happens only at this safe point: native re-reads the
-	// arena base and str_used after every yield. Growth preserves content so
-	// tape string offsets written before the growth stay resolvable in the new
-	// backing.
-	need := max(int(m.Core.StrUsed)+f.n+64, feedArenaFloor)
-	if displaced := p.alloc.GrowStrArenaPreserve(int(m.Core.StrUsed), need); displaced != nil {
-		if err := recordStrProv(m, displaced, int(m.Core.StrUsed)); err != nil {
-			return err
-		}
-	}
-	m.Alloc.StrArena = (*byte)(unsafe.SliceData(p.alloc.StrArena))
-	m.Alloc.StrArenaCap = uint64(cap(p.alloc.StrArena))
-
-	// Tape words consumed from one window are bounded by two per source byte
-	// plus slack, so the per-window reservation keeps the vd submachine's
-	// unchecked bump writes safe. Growth preserves content, keeping container
-	// indices and seams written earlier valid. The ABI view syncs on every
-	// mount: a reused allocator view can satisfy the need without growth.
-	if p.tt.HasValueField || p.tt.HasPolyField {
-		tapeNeed := int(m.Alloc.TapeUsed) + 2*f.n + 64
-		if cap(p.alloc.TapeArena) < tapeNeed {
-			p.alloc.GrowTapeArenaPreserve(int(m.Alloc.TapeUsed), tapeNeed)
-			if c := cap(p.alloc.TapeArena); c > maxSeamDistance {
-				return fmt.Errorf("vjson: input too large: a %d-word tape arena exceeds the %d-word seam distance limit",
-					c, maxSeamDistance)
-			}
-		}
-		m.Alloc.TapeArena = (*uint64)(unsafe.SliceData(p.alloc.TapeArena))
-		m.Alloc.TapeArenaCap = uint64(cap(p.alloc.TapeArena))
+	if err := p.reserveWindow(m, f.n); err != nil {
+		return err
 	}
 
 	wctx := ndec.BindWindowScanCtx{
@@ -252,6 +239,53 @@ func (f *feedState) mountWindow(p *Parser, m *ndec.BindMachine) error {
 	return nil
 }
 
+// reserveWindow grows both arenas so native can consume the last remaining
+// bytes of the window without a capacity check, and syncs the ABI views. It
+// runs only while native is stopped at a point that re-reads the arena bases:
+// a window mount, a value start, and a stream scope exit. Growth preserves
+// content, so string offsets, container indices, and seams written earlier
+// stay valid in the new backing.
+func (p *Parser) reserveWindow(m *ndec.BindMachine, remaining int) error {
+	used := int(m.Core.StrUsed)
+	// Objects still open may copy strings of earlier windows when they close,
+	// so the bound covers this generation from its start. The bytes it has read
+	// and the bytes it has used both bound what it decoded.
+	f := p.feed
+	decode := min(used+remaining, int(f.base-f.strStart)+f.n)
+	need := max(p.tt.StrArenaBound(decode), feedArenaFloor)
+	if uint64(need) > maxStrOffset && p.storesStrOffsets() {
+		return checkStrBound(need)
+	}
+	// An empty generation published no string, so it needs no provenance entry.
+	if displaced := p.alloc.GrowStrArenaPreserve(used, need, max(decode+vbind.StrArenaTail, feedArenaFloor)); displaced != nil && used > 0 {
+		if err := recordStrProv(m, displaced, used); err != nil {
+			return err
+		}
+	}
+	m.Alloc.StrArena = (*byte)(unsafe.SliceData(p.alloc.StrArena))
+	m.Alloc.StrArenaCap = uint64(cap(p.alloc.StrArena))
+
+	if !p.tt.HasValueField && !p.tt.HasPolyField {
+		return nil
+	}
+	tapeUsed := int(m.Alloc.TapeUsed)
+	// Both bounds hold; the second keeps a long value of few tokens small.
+	tapeNeed := min(p.tt.TapeBound(int(f.base-f.tapeStart)+f.n), p.tt.TapeBoundFrom(tapeUsed, remaining))
+	if cap(p.alloc.TapeArena) < tapeNeed {
+		if err := checkTapeWords(tapeNeed); err != nil {
+			return err
+		}
+		// A stream scope may release the retired arena before the drive
+		// ends. No tape walk spans an input yield or a stream, so none needs
+		// the base.
+		m.Alloc.ValueTape = nil
+		p.alloc.GrowTapeArenaPreserve(tapeUsed, tapeNeed, maxSeamDistance)
+	}
+	m.Alloc.TapeArena = (*uint64)(unsafe.SliceData(p.alloc.TapeArena))
+	m.Alloc.TapeArenaCap = uint64(cap(p.alloc.TapeArena))
+	return nil
+}
+
 // feedCursorOff reads the machine cursor's window offset: the first
 // structural the binder has not consumed, or a scan sentinel value at the
 // stable edge.
@@ -269,6 +303,11 @@ func (f *feedState) unconsumedOff(m *ndec.BindMachine) int {
 		off = stable
 	}
 	return off
+}
+
+// offset is unconsumedOff as an absolute document offset.
+func (f *feedState) offset(m *ndec.BindMachine) uint64 {
+	return f.base + uint64(f.unconsumedOff(m))
 }
 
 // compact moves the window suffix starting at cut to the window head.
@@ -407,6 +446,7 @@ func (p *Parser) feedBegin(m *ndec.BindMachine, rootDst unsafe.Pointer, f *feedS
 	m.Core.Phase = 0 // Select the streaming root bootstrap.
 
 	p.streamScopes = p.streamScopes[:0]
+	p.tapeScope, p.tapeShared = nil, false
 
 	// A continued feed keeps the live window view it already mounted.
 	cont := f.liveFor == m
@@ -422,10 +462,10 @@ func (p *Parser) feedBegin(m *ndec.BindMachine, rootDst unsafe.Pointer, f *feedS
 	// doc gate is tighter than the tape gates below: a poly tree's tape is
 	// scratch consumed by the case walker and never published.
 	if p.tt.HasValueField {
-		f.doc = syncDoc(allocABI)
+		f.doc = p.newDoc(m)
 	} else {
 		f.doc = nil
-		allocABI.ValueDoc = nil
+		p.setDoc(m, nil)
 	}
 	allocABI.TapeArena = nil
 	allocABI.TapeArenaCap = 0
@@ -445,24 +485,12 @@ func (p *Parser) feedBegin(m *ndec.BindMachine, rootDst unsafe.Pointer, f *feedS
 	// pointer store hands the write barrier a base whose span is already gone.
 	m.TruncateStrProv(0)
 
+	f.strStart, f.tapeStart = f.base, f.base
 	if cont {
-		remaining := f.n - f.unconsumedOff(m)
-		need := max(remaining+64, feedArenaFloor)
-		p.alloc.GrowStrArenaPreserve(0, need)
-		allocABI.StrArena = (*byte)(unsafe.SliceData(p.alloc.StrArena))
-		allocABI.StrArenaCap = uint64(cap(p.alloc.StrArena))
-
-		if p.tt.HasValueField || p.tt.HasPolyField {
-			tapeNeed := 2*remaining + 64
-			if cap(p.alloc.TapeArena) < tapeNeed {
-				p.alloc.GrowTapeArenaPreserve(0, tapeNeed)
-				if c := cap(p.alloc.TapeArena); c > maxSeamDistance {
-					return fmt.Errorf("vjson: input too large: a %d-word tape arena exceeds the %d-word seam distance limit",
-						c, maxSeamDistance)
-				}
-			}
-			allocABI.TapeArena = (*uint64)(unsafe.SliceData(p.alloc.TapeArena))
-			allocABI.TapeArenaCap = uint64(cap(p.alloc.TapeArena))
+		f.strStart = f.offset(m)
+		f.tapeStart = f.strStart
+		if err := p.reserveWindow(m, f.n-f.unconsumedOff(m)); err != nil {
+			return err
 		}
 	}
 
@@ -507,28 +535,31 @@ func (p *Parser) unmarshalFeed(r io.Reader, rootDst unsafe.Pointer) error {
 		f.raw = make([]byte, feedInitialWindow)
 	}
 	p.feed = f
-	if err := p.feedBegin(m, rootDst, f); err != nil {
-		return err
-	}
+	// The cleanup below seals the string arena up to StrUsed, so the previous
+	// call's extent and its shared tape must be gone before any exit can run it.
+	m.Core.StrUsed = 0
+	p.tapeShared = false
 
 	// Any exit before feedFinish commits, an error or a panic escaping user
 	// code, seals the string bytes the destination may already reference.
 	committed := false
 	defer func() {
 		if !committed {
-			sealFailedStrArena(p.alloc, m)
+			p.sealFailedArenas(m)
 		}
 		p.feed = nil
 		// Nil provenance entries while their retired backings are still
 		// retained; the release below drops them.
 		m.TruncateStrProv(0)
+		p.dropRecordTargets()
+		m.DropTapeViews(p.structural)
 		p.alloc.Release()
 		// The window and raw scratch die with the feed state while the pooled
 		// machine lives on, so their views must go while f still roots the
 		// backings.
 		m.DropWindowView()
 		m.Ctx.RootDst = nil
-		m.Alloc.ValueDoc = nil
+		p.setDoc(m, nil)
 		if f.raw != nil {
 			m.DropRawView()
 		}
@@ -537,6 +568,9 @@ func (p *Parser) unmarshalFeed(r io.Reader, rootDst unsafe.Pointer) error {
 		runtime.KeepAlive(f.raw)
 	}()
 
+	if err := p.feedBegin(m, rootDst, f); err != nil {
+		return err
+	}
 	if err := f.fill(); err != nil {
 		return err
 	}
@@ -549,6 +583,9 @@ func (p *Parser) unmarshalFeed(r io.Reader, rootDst unsafe.Pointer) error {
 		return err
 	}
 	if err := f.checkTrailing(m); err != nil {
+		// The value is bound and its map headers are in the destination, so its
+		// entries publish as on the contiguous trailing data error.
+		drainMapSlotsOnAbort(p, m)
 		return err
 	}
 	if err := p.feedFinish(m, f); err != nil {

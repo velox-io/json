@@ -496,7 +496,7 @@ func TestServeStrArenaFirstAllocSizesToAmortize(t *testing.T) {
 	a := NewAllocator(tt)
 
 	const srcLen = 1000
-	a.EnsureStrArena(srcLen)
+	a.EnsureStrArena(srcLen, srcLen+StrArenaTail)
 	buf := a.StrArena
 
 	wantCap := strArenaAmortize*srcLen + StrArenaTail
@@ -510,13 +510,13 @@ func TestServeStrArenaReusesAcrossParses(t *testing.T) {
 	a := NewAllocator(tt)
 
 	const srcLen = 1000
-	a.EnsureStrArena(srcLen)
+	a.EnsureStrArena(srcLen, srcLen+StrArenaTail)
 	buf1 := a.StrArena
 	base := unsafe.Pointer(unsafe.SliceData(buf1))
 
 	a.CommitStrArena(srcLen)
 
-	a.EnsureStrArena(srcLen)
+	a.EnsureStrArena(srcLen, srcLen+StrArenaTail)
 	buf2 := a.StrArena
 	if unsafe.Pointer(unsafe.SliceData(buf2)) != unsafe.Add(base, srcLen) {
 		t.Errorf("parse 2 view start = %p, want %p (bump cursor advanced by srcLen)",
@@ -529,14 +529,14 @@ func TestServeStrArenaReusesAcrossParses(t *testing.T) {
 
 	for i := 2; i < strArenaAmortize; i++ {
 		a.CommitStrArena(srcLen)
-		a.EnsureStrArena(srcLen)
+		a.EnsureStrArena(srcLen, srcLen+StrArenaTail)
 		bufN := a.StrArena
 		if uintptr(cap(bufN)) < srcLen+StrArenaTail {
 			t.Errorf("parse %d cap = %d, want >= %d (must fit one more parse)", i, cap(bufN), srcLen+StrArenaTail)
 		}
 	}
 	a.CommitStrArena(srcLen)
-	a.EnsureStrArena(srcLen)
+	a.EnsureStrArena(srcLen, srcLen+StrArenaTail)
 	bufNext := a.StrArena
 	if uintptr(cap(bufNext)) != strArenaAmortize*srcLen+StrArenaTail {
 		t.Errorf("after exhaustion, grow should reset cap to %d, got %d",
@@ -548,13 +548,13 @@ func TestServeStrArenaGrowDropsAllocatorRef(t *testing.T) {
 	tt := makeTreeForBatch(t)
 	a := NewAllocator(tt)
 
-	a.EnsureStrArena(100)
+	a.EnsureStrArena(100, 100+StrArenaTail)
 	buf1 := a.StrArena
 	oldData := unsafe.Pointer(unsafe.SliceData(buf1))
 	growSrcLen := strArenaAmortize * 100
 	a.CommitStrArena(100)
 
-	a.EnsureStrArena(growSrcLen)
+	a.EnsureStrArena(growSrcLen, growSrcLen+StrArenaTail)
 	if unsafe.Pointer(unsafe.SliceData(a.StrArena)) == oldData {
 		t.Error("grow should install a new backing, not return the old one")
 	}
@@ -569,10 +569,10 @@ func TestServeStrArenaGrowsWhenSrcLenExceedsBacking(t *testing.T) {
 	tt := makeTreeForBatch(t)
 	a := NewAllocator(tt)
 
-	a.EnsureStrArena(100)
+	a.EnsureStrArena(100, 100+StrArenaTail)
 	a.CommitStrArena(100)
 
-	a.EnsureStrArena(5000)
+	a.EnsureStrArena(5000, 5000+StrArenaTail)
 	buf := a.StrArena
 	if uintptr(cap(buf)) != strArenaAmortize*5000+StrArenaTail {
 		t.Errorf("after grow for srcLen=5000, cap = %d, want %d",
@@ -584,12 +584,12 @@ func TestCommitStrArenaAdvancesCursor(t *testing.T) {
 	tt := makeTreeForBatch(t)
 	a := NewAllocator(tt)
 
-	a.EnsureStrArena(1000)
+	a.EnsureStrArena(1000, 1000+StrArenaTail)
 	buf1 := a.StrArena
 	buf1[0] = 0xAB
 
 	a.CommitStrArena(400)
-	a.EnsureStrArena(1000)
+	a.EnsureStrArena(1000, 1000+StrArenaTail)
 	buf2 := a.StrArena
 	if &buf2[0] != &buf1[400] {
 		t.Errorf("parse 2 view start = %p, want %p (cursor advanced by 400)", &buf2[0], &buf1[400])
@@ -707,7 +707,7 @@ func TestReleaseScopedKeepsLiveBackingsStaged(t *testing.T) {
 			t.Fatalf("Carve: %v", err)
 		}
 	}
-	a.EnsureStrArena(1024)
+	a.EnsureStrArena(1024, 1024+StrArenaTail)
 
 	mark := a.RetainMark()
 	// Exhaust the live block so the release has a replaced backing to drop.

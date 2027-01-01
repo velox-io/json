@@ -2,11 +2,13 @@ package vjson
 
 import (
 	"bytes"
+	"io"
 	"math"
 	"runtime"
 	"sync"
 	"unsafe"
 
+	"github.com/velox-io/json/internal/gdec"
 	"github.com/velox-io/json/jerr"
 	"github.com/velox-io/json/native/ndec"
 )
@@ -86,6 +88,10 @@ func reformat(dst *bytes.Buffer, src []byte, compact bool, prefix, indent string
 		case ndec.FmtFull: // DstLen holds the exact needed size
 			grow = int(ctx.DstLen)
 		default:
+			// The formatter names a literal or number the end cuts short malformed.
+			if _, eof, _ := gdec.Locate(src, gdec.ScanCtl); eof && ctx.Err != ndec.ErrDepth {
+				return jerr.NewSyntaxErrorWrap("json: unexpected end of input", int(ctx.ErrPos), io.ErrUnexpectedEOF)
+			}
 			return fmtErr(int(ctx.Err), int(ctx.ErrPos))
 		}
 	}

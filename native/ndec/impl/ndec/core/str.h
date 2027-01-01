@@ -246,6 +246,7 @@ static __attribute__((noinline)) int32_t ndec_str_decode_scalar(const uint8_t *s
       di += written;
       continue;
     }
+    if (UNLIKELY(c < 0x20) && esc_seen) *esc_seen = 1;
     *di++ = c;
     si++;
   }
@@ -267,26 +268,38 @@ static __attribute__((noinline)) int32_t ndec_str_decode_scalar(const uint8_t *s
  * AVX2 pmovmskb:      one bit per byte directly.
  *
  * NDEC_STR_CHUNK == 0 selects a scalar-only fallback (no SIMD path).
+ *
+ * A non-NULL ctl receives the mask of raw control bytes. The tape needs to
+ * know of them and pays one compare here instead of a second pass.
  */
 #if defined(__AVX2__)
 
 #define NDEC_STR_CHUNK 32
 typedef uint32_t ndec_str_mask;
 
-INLINE void ndec_str_chunk_scan(const uint8_t *src, uint8_t *dst, ndec_str_mask *bs, ndec_str_mask *qt, int *hi) {
+INLINE ndec_str_mask ndec_str_avx2_control(__m256i v) {
+  const __m256i top = _mm256_set1_epi8(0x1F);
+  return (ndec_str_mask)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(v, top), top));
+}
+
+INLINE void ndec_str_chunk_scan(const uint8_t *src, uint8_t *dst, ndec_str_mask *bs, ndec_str_mask *qt, int *hi,
+                                ndec_str_mask *ctl) {
   __m256i v = _mm256_loadu_si256((const __m256i *)src);
   _mm256_storeu_si256((__m256i *)dst, v);
   *bs = (ndec_str_mask)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\')));
   *qt = (ndec_str_mask)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')));
   *hi = !_mm256_testz_si256(v, _mm256_set1_epi8((char)0x80));
+  if (ctl) *ctl = ndec_str_avx2_control(v);
 }
 /* Same scan, no store. Used by the raw (uncopied) phase of the zero-copy
  * string state machine. */
-INLINE void ndec_str_chunk_scan_noload(const uint8_t *src, ndec_str_mask *bs, ndec_str_mask *qt, int *hi) {
+INLINE void ndec_str_chunk_scan_noload(const uint8_t *src, ndec_str_mask *bs, ndec_str_mask *qt, int *hi,
+                                       ndec_str_mask *ctl) {
   __m256i v = _mm256_loadu_si256((const __m256i *)src);
   *bs       = (ndec_str_mask)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\')));
   *qt       = (ndec_str_mask)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')));
   *hi       = !_mm256_testz_si256(v, _mm256_set1_epi8((char)0x80));
+  if (ctl) *ctl = ndec_str_avx2_control(v);
 }
 INLINE uint32_t ndec_str_mask_ctz(ndec_str_mask m) {
   return (uint32_t)__builtin_ctz(m);
@@ -315,7 +328,8 @@ INLINE int ndec_str_neon_high(const uint8_t *src) {
   return vminvq_s8(vorrq_s8(v0, v1)) < 0;
 }
 
-INLINE void ndec_str_chunk_scan(const uint8_t *src, uint8_t *dst, ndec_str_mask *bs, ndec_str_mask *qt, int *hi) {
+INLINE void ndec_str_chunk_scan(const uint8_t *src, uint8_t *dst, ndec_str_mask *bs, ndec_str_mask *qt, int *hi,
+                                ndec_str_mask *ctl) {
   uint8x16_t v0 = vld1q_u8(src);
   uint8x16_t v1 = vld1q_u8(src + 16);
   vst1q_u8(dst, v0);
@@ -327,8 +341,10 @@ INLINE void ndec_str_chunk_scan(const uint8_t *src, uint8_t *dst, ndec_str_mask 
   *bs            = ndec_str_neon_pack32(bs0, bs1);
   *qt            = ndec_str_neon_pack32(qt0, qt1);
   *hi            = ndec_str_neon_high(src);
+  if (ctl) *ctl = ndec_str_neon_pack32(vcltq_u8(v0, vdupq_n_u8(0x20)), vcltq_u8(v1, vdupq_n_u8(0x20)));
 }
-INLINE void ndec_str_chunk_scan_noload(const uint8_t *src, ndec_str_mask *bs, ndec_str_mask *qt, int *hi) {
+INLINE void ndec_str_chunk_scan_noload(const uint8_t *src, ndec_str_mask *bs, ndec_str_mask *qt, int *hi,
+                                       ndec_str_mask *ctl) {
   uint8x16_t v0  = vld1q_u8(src);
   uint8x16_t v1  = vld1q_u8(src + 16);
   uint8x16_t bs0 = vceqq_u8(v0, vdupq_n_u8('\\'));
@@ -338,6 +354,7 @@ INLINE void ndec_str_chunk_scan_noload(const uint8_t *src, ndec_str_mask *bs, nd
   *bs            = ndec_str_neon_pack32(bs0, bs1);
   *qt            = ndec_str_neon_pack32(qt0, qt1);
   *hi            = ndec_str_neon_high(src);
+  if (ctl) *ctl = ndec_str_neon_pack32(vcltq_u8(v0, vdupq_n_u8(0x20)), vcltq_u8(v1, vdupq_n_u8(0x20)));
 }
 INLINE uint32_t ndec_str_mask_ctz(ndec_str_mask m) {
   return (uint32_t)__builtin_ctz(m);
@@ -359,9 +376,10 @@ INLINE uint32_t ndec_str_mask_ctz(ndec_str_mask m) {
  * lands its shifted sentinel explicitly. Published strings commit ret + 1
  * bytes, while scratch callers may overwrite the result in place.
  *
- * esc_seen (NULL allowed) receives 1 when any escape was decoded. An esc_seen
- * of 0 means the body is verbatim source text: no backslash preceded the
- * closing quote, the TAPE_STRING_FREE predicate. The validate policy selects
+ * esc_seen (NULL allowed) receives 1 when any escape was decoded or a raw
+ * control byte copied, which the lax scan lets into a body. An esc_seen of 0
+ * means the body needs no escape: its source text is its JSON spelling, the
+ * TAPE_STRING_FREE predicate. The validate policy selects
  * the high-bit treatment (see the header comment); validate == 0 keeps every
  * high-bit byte on the SIMD store path. */
 INLINE int32_t ndec_str_parse(const uint8_t *src, uint8_t *dst, int *esc_seen, int validate) {
@@ -370,9 +388,9 @@ INLINE int32_t ndec_str_parse(const uint8_t *src, uint8_t *dst, int *esc_seen, i
 
 #if NDEC_STR_CHUNK
   for (;;) {
-    ndec_str_mask bs, qt;
+    ndec_str_mask bs, qt, ctl = 0;
     int hi;
-    ndec_str_chunk_scan(si, di, &bs, &qt, &hi);
+    ndec_str_chunk_scan(si, di, &bs, &qt, &hi, esc_seen ? &ctl : NULL);
     /* Quote first: `bs - 1` clears all bits >= lowest bs (or is all-ones
      * if bs == 0); ANDing with qt detects a quote at a strictly earlier
      * position, including the no-bs case. */
@@ -381,6 +399,8 @@ INLINE int32_t ndec_str_parse(const uint8_t *src, uint8_t *dst, int *esc_seen, i
        * still hide invalid bytes before it, so validation runs before the
        * fast return. */
       if (UNLIKELY(validate && hi)) return ndec_str_decode_scalar(si, dst, di, esc_seen, validate);
+      /* qt ^ (qt - 1) covers the bytes up to the quote. */
+      if (UNLIKELY((ctl & (qt ^ (qt - 1))) != 0)) *esc_seen = 1;
       return (int32_t)(di - dst + ndec_str_mask_ctz(qt));
     }
     /* Under validate a high-bit chunk needs the UTF-8 replacing decoder.
@@ -390,6 +410,7 @@ INLINE int32_t ndec_str_parse(const uint8_t *src, uint8_t *dst, int *esc_seen, i
       return ndec_str_decode_scalar(si, dst, di, esc_seen, validate);
     }
     if (LIKELY(bs == 0)) {
+      if (UNLIKELY(ctl != 0)) *esc_seen = 1;
       si += NDEC_STR_CHUNK;
       di += NDEC_STR_CHUNK;
       continue;
@@ -448,18 +469,23 @@ INLINE int32_t ndec_str_parse(const uint8_t *src, uint8_t *dst, int *esc_seen, i
  * body length for an escape-free string, 2 with the first backslash offset when
  * decoding is required, 3 (validate only) with the first high-bit byte offset
  * when UTF-8 replacement is required, or -1 when the raw length exceeds 24
- * bits. The caller handles result 2 with ndec_str_parse_zc_continue; result 3
- * exists only under validate, whose caller decodes rather than alias. Raw
- * callers alias any escape-free body, high-bit bytes included. */
-INLINE int32_t ndec_str_parse_zc_scan(const uint8_t *src, uint32_t *out_len, uint32_t *prefix_bp, int validate) {
+ * bits. Under a constant nonzero ctl, 4 names a body with a raw control byte
+ * ahead of any escape, which may not alias. The caller handles result 2 with
+ * ndec_str_parse_zc_continue; result 3 exists only under validate, whose
+ * caller decodes rather than alias. Raw callers alias any escape-free body,
+ * high-bit bytes included.
+ */
+INLINE int32_t ndec_str_parse_zc_scan(const uint8_t *src, uint32_t *out_len, uint32_t *prefix_bp, int validate,
+                                      int ctl) {
   const uint8_t *si = src;
 
 #if NDEC_STR_CHUNK
   for (;;) {
-    ndec_str_mask bs, qt;
+    ndec_str_mask bs, qt, cm = 0;
     int hi;
-    ndec_str_chunk_scan_noload(si, &bs, &qt, &hi);
+    ndec_str_chunk_scan_noload(si, &bs, &qt, &hi, ctl ? &cm : NULL);
     if (((bs - 1) & qt) != 0) {
+      if (UNLIKELY((cm & (qt ^ (qt - 1))) != 0)) return 4;
       uint32_t qoff = ndec_str_mask_ctz(qt);
       /* Under validate a high-bit chunk may carry the quote: zero-copy stays
        * valid only while every byte before the quote is ASCII. */
@@ -504,6 +530,7 @@ INLINE int32_t ndec_str_parse_zc_scan(const uint8_t *src, uint32_t *out_len, uin
       *prefix_bp = (uint32_t)(si - src) + ndec_str_mask_ctz(bs);
       return 2;
     }
+    if (UNLIKELY(cm != 0)) return 4;
     si += NDEC_STR_CHUNK;
   }
 #else
@@ -519,6 +546,7 @@ INLINE int32_t ndec_str_parse_zc_scan(const uint8_t *src, uint32_t *out_len, uin
       *prefix_bp = (uint32_t)(si - src);
       return 2;
     }
+    if (ctl && UNLIKELY(c < 0x20)) return 4;
     si++;
   }
 #endif
@@ -538,7 +566,7 @@ INLINE int32_t ndec_str_parse_zc_continue(const uint8_t *src, uint8_t *dst, uint
   for (;;) {
     ndec_str_mask bs, qt;
     int hi;
-    ndec_str_chunk_scan(si, di, &bs, &qt, &hi);
+    ndec_str_chunk_scan(si, di, &bs, &qt, &hi, NULL);
     if (((bs - 1) & qt) != 0) {
       return (int32_t)(di - dst) + (int32_t)ndec_str_mask_ctz(qt);
     }

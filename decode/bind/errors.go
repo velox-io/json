@@ -103,15 +103,22 @@ func mkBindErr(p *Parser, e bindErrInfo, src []byte, srcBase uint64, valueRooted
 	}
 	switch kind {
 	case ndec.BindErrSyntax:
-		if !hasPos && p.pathSrc != nil {
-			// The scan verdict names no position; the drive's source holds
-			// the document from its root, so the first defect locates.
-			if off, eof, ok := gdec.Locate(p.pathSrc, p.scanMode()); ok {
+		truncated := false
+		if p.pathSrc != nil {
+			// The drive's source holds the document from its root, so its first
+			// defect decides, and locates the scan verdict, which names no
+			// position. The walks see only the token they stopped at: a literal
+			// or number cut short looks malformed to them.
+			off, eof, ok := gdec.Locate(p.pathSrc, p.scanMode())
+			truncated = eof && p.pathEnds
+			if ok && !hasPos {
 				pos = p.pathBase + uint64(off)
-				if eof {
-					return jerr.NewSyntaxErrorWrap("bind: unexpected end of input", int(pos), io.ErrUnexpectedEOF)
-				}
 			}
+		} else {
+			truncated = p.tokenTruncated(e, src, srcBase)
+		}
+		if truncated {
+			return jerr.NewSyntaxErrorWrap("bind: unexpected end of input", int(pos), io.ErrUnexpectedEOF)
 		}
 		return jerr.NewSyntaxError("bind: syntax error", int(pos))
 	case ndec.BindErrEOF:
@@ -217,6 +224,18 @@ func mkBindErr(p *Parser, e bindErrInfo, src []byte, srcBase uint64, valueRooted
 	default:
 		return jerr.NewSyntaxError("bind: native error", int(pos))
 	}
+}
+
+// tokenTruncated reports whether the end of a streamed input cuts off the token
+// the syntax error e names. A window starts anywhere in the document, so only
+// that token can be judged, and only where the walk expected a value.
+func (p *Parser) tokenTruncated(e bindErrInfo, src []byte, srcBase uint64) bool {
+	if p.feed == nil || !p.feed.final || e.Detail == ndec.BindSyntaxOffValue ||
+		e.Pos < srcBase || e.Pos-srcBase >= uint64(len(src)) {
+		return false
+	}
+	_, eof, _ := gdec.Locate(src[e.Pos-srcBase:], p.scanMode())
+	return eof
 }
 
 // mkVariantErr uses the variant index and host pointer stashed in the yield to

@@ -175,16 +175,23 @@ func (d *Decoder) Decode(v any) error {
 	bound := false
 	defer func() {
 		if bound {
-			sealFailedStrArena(p.alloc, m)
+			p.sealFailedArenas(m)
 		}
 		f.disarmSkip()
 		p.feed = nil
 		// Nil provenance entries while their retired backings are still
 		// retained; the release below drops them.
 		m.TruncateStrProv(0)
+		if m.HasTapeCursor(p.structural) {
+			// The walk died inside a merged tape, so no window offset to
+			// resume from survives.
+			f.unmount()
+		}
+		p.dropRecordTargets()
+		m.DropTapeViews(p.structural)
 		p.alloc.Release()
 		m.Ctx.RootDst = nil
-		m.Alloc.ValueDoc = nil
+		p.setDoc(m, nil)
 		runtime.KeepAlive(ptr)
 		runtime.KeepAlive(f.win)
 		runtime.KeepAlive(f.raw)
@@ -253,8 +260,8 @@ func (d *Decoder) Decode(v any) error {
 	return nil
 }
 
-// failDecode applies the error policy. A type mismatch that reached
-// document_end consumed the failed value and left the machine cursor at the
+// failDecode applies the error policy. A type mismatch the walk carried to the
+// end of the value consumed it and left the machine cursor at the
 // next value, so it returns non-sticky, like encoding/json, with the value
 // boundary advanced as a success would; a mismatch that aborted mid-value,
 // and any syntax error, leaves the stream position undefined and sticks. The
@@ -266,7 +273,9 @@ func (d *Decoder) failDecode(f *feedState, m *ndec.BindMachine, err error) error
 		}
 		return err
 	}
-	if walkCompleted(m, err) {
+	// A tape cursor means the walk aborted inside a merged tape, whose words
+	// name no window offset.
+	if walkCompleted(m, err) && walkConsumed(m) && !m.HasTapeCursor(d.parser.structural) {
 		f.consumed = f.unconsumedOff(m)
 		return err
 	}
@@ -291,7 +300,7 @@ func (d *Decoder) armSkip(f *feedState, start uint64) {
 // sticky. The failed value's machine state dies with the skip; the next
 // Decode remounts the window from the surviving suffix.
 func (d *Decoder) skipToNewline(f *feedState) error {
-	f.liveFor = nil
+	f.unmount()
 	start := f.consumed
 	if a := &f.skip; a.armed {
 		if a.found {
@@ -347,7 +356,7 @@ func (d *Decoder) More() bool {
 			// to the window end are the only candidates for another value.
 			// The raw refill below moves window content, so the machine
 			// mount ends here; the next Decode remounts.
-			f.liveFor = nil
+			f.unmount()
 			f.compact(f.unconsumedOff(m))
 		} else {
 			f.compact(f.consumed)

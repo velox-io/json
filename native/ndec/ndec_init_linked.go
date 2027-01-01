@@ -11,8 +11,8 @@ import "unsafe"
 // execblob; the trampoline_*_linked.s files call the exported ndec_*
 // symbols directly. Production builds never set this tag.
 
-// stackReserve grows the Go stack before entering the deepest native bind
-// chain. The body lives in trampoline_amd64_linked.s / trampoline_arm64_linked.s.
+// stackReserve grows the Go stack before entering the deepest native
+// chains. The body lives in trampoline_amd64_linked.s / trampoline_arm64_linked.s.
 func stackReserve()
 
 //go:noescape

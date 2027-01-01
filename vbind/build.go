@@ -31,6 +31,9 @@ func Build(root *typ.UniType) (*TypeTree, error) {
 		return nil, err
 	}
 
+	b.propagateContainsUnmarshaler()
+	b.registerMapValueSlots()
+
 	// SCC classification requires the complete backing dependency graph.
 	b.markSCCGroups()
 
@@ -56,6 +59,7 @@ func Build(root *typ.UniType) (*TypeTree, error) {
 	// resolveChildPointers rewrites both into ABI pointers.
 	splitTapeSites := b.countSplitTapeSites(rootIdx)
 	tapeBindMayAppendStrings := b.tapeBindMayAppendStrings()
+	bounds := b.computeArenaBounds()
 
 	if err := b.resolveChildPointers(); err != nil {
 		return nil, err
@@ -88,6 +92,9 @@ func Build(root *typ.UniType) (*TypeTree, error) {
 		HasPolyField:             len(b.polys) > 0,
 		HasSplitTape:             b.hasSplitTape,
 		TapeBindMayAppendStrings: tapeBindMayAppendStrings,
+		StrCopies:                bounds.strCopies,
+		TapeBindStrCopies:        bounds.tapeBindStrCopies,
+		TapeLevels:               bounds.tapeLevels,
 		HasRawSpan:               b.hasRawSpan,
 		SplitTapeSites:           splitTapeSites,
 		HasStreamField:           b.hasStreamField,
@@ -118,7 +125,7 @@ type builder struct {
 	anyTypeIdx          uint32
 	groupCount          uint32
 	unmarshalHooks      []*typ.InterfaceHooks // parallel to types
-	containsUnmarshaler []bool                // transitive and parallel to types
+	containsUnmarshaler []bool                // parallel to types; transitive once propagateContainsUnmarshaler ran
 	writesStr           []bool                // transitive, parallel to types: subtree can append str_arena bytes
 	writesTape          []bool                // transitive, parallel to types: subtree can append tape words
 	publishesValue      []bool                // transitive, parallel to types: subtree can publish a Value doc
@@ -153,6 +160,7 @@ type mapSite struct {
 	mapRType     unsafe.Pointer
 	valRType     unsafe.Pointer // nil when V holds no pointers
 	key          *typ.UniType
+	val          *typ.UniType
 }
 
 // pointerCycle returns the first type that ut's chain of pointer layers
@@ -271,9 +279,6 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 		p.AllocClass = int32(b.registerSlotClass(pi.ElemType))
 		info.child = uintptr(childIdx)
 		meta.PointerMeta().PtrChildSize = uint32(pi.ElemType.Size)
-		if b.containsUnmarshaler[childIdx] {
-			b.containsUnmarshaler[idx] = true
-		}
 	case typ.KindStruct:
 		si, _ := ut.Ext.(*typ.StructTypeInfo)
 		if si == nil {
@@ -429,14 +434,6 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 		// Escaped field keys intern into str_arena, so a struct element can
 		// append string bytes even when no field type does.
 		b.writesStr[idx] = true
-		// A transitive heap writing field requires scannable staging when this struct
-		// appears as a map value.
-		for i := range fieldTypeIdxs {
-			if b.containsUnmarshaler[fieldTypeIdxs[i]] {
-				b.containsUnmarshaler[idx] = true
-				break
-			}
-		}
 	case typ.KindSlice, typ.KindStream:
 		li, _ := ut.Ext.(*typ.SliceTypeInfo)
 		if li == nil || li.ElemType == nil {
@@ -495,10 +492,6 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 		if li.ElemType.Kind == typ.KindUint8 {
 			b.containsUnmarshaler[idx] = true
 		}
-		// RecBatch classification must wait for the complete backing dependency graph.
-		if b.containsUnmarshaler[childIdx] {
-			b.containsUnmarshaler[idx] = true
-		}
 	case typ.KindArray:
 		ai, _ := ut.Ext.(*typ.ArrayTypeInfo)
 		if ai == nil || ai.ElemType == nil {
@@ -512,9 +505,6 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 		ap.ChildSize = uint32(ai.ElemType.Size)
 		info.child = uintptr(childIdx)
 		meta.ArrayMeta().ArrayLen = uint32(ai.ArrayLen)
-		if b.containsUnmarshaler[childIdx] {
-			b.containsUnmarshaler[idx] = true
-		}
 	case typ.KindMap:
 		mi, _ := ut.Ext.(*typ.MapTypeInfo)
 		if mi == nil || mi.KeyType == nil || mi.ValType == nil {
@@ -541,19 +531,15 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 			return 0, fmt.Errorf("vbind: map value type %s contains stream.Stream[T] at %s; stream fields require a pre-registered handler on a specific field instance, which map values cannot provide", mi.ValType.Type, path)
 		}
 
-		valSize := uint32(mi.ValType.Size)
-		if b.containsUnmarshaler[valIdx] {
-			b.containsUnmarshaler[idx] = true
+		// Native sizes a region, and adds it to the buffer cursor, in 32 bits.
+		if region := RegionHeaderSize + RegionSlotsPerMap*(MapValOff+uint64(mi.ValType.Size)+7); region > maxMapBufBytes {
+			return 0, fmt.Errorf("vbind: map value type %s of %d bytes is too large; use a pointer value", mi.ValType.Type, mi.ValType.Size)
 		}
+		valSize := uint32(mi.ValType.Size)
 		// Map staging owns its key bytes in str_arena.
 		b.writesStr[idx] = true
 		stride := MapValOff + ((valSize + 7) &^ 7)
 		kvStride := stride
-		valIsDeferred := b.mapValueNeedsIndirection(valIdx)
-		valSlotClass := int32(-1)
-		if valIsDeferred {
-			valSlotClass = int32(b.registerSlotClass(mi.ValType))
-		}
 		var valRType unsafe.Pointer
 		if mi.ValHasPtr {
 			valRType = mi.ValType.Ptr
@@ -569,10 +555,11 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 			kvStride:     kvStride,
 			valIdx:       valIdx,
 			stride:       stride,
-			valSlotClass: valSlotClass,
+			valSlotClass: -1, // registerMapValueSlots
 			mapRType:     ut.Ptr,
 			valRType:     valRType,
 			key:          mi.KeyType,
+			val:          mi.ValType,
 		})
 	case typ.KindAny:
 		// The seen entry must already exist before collecting []any and map[string]any,
@@ -628,26 +615,69 @@ func (b *builder) collect(ut *typ.UniType) (uint32, error) {
 	// Preserve flags already set by kind specific collection. Allocator mode
 	// belongs to SlotTemplate and must never enter this byte.
 	info.flags |= kindFlags(info.Kind)
-	switch info.Kind {
-	case KindStruct, KindArray, KindSlice, KindMap:
-		// An aggregate that reaches a deferred type has to be redirected to
-		// scannable storage when it lands in the noscan map staging buffer. All
-		// four are stamped, not just the two with inline storage: a slice header
-		// and an *hmap are written into the entry just as directly, and the drain
-		// dereferences the entry for any of them (mapValueNeedsIndirection).
-		//
-		// The flag is read only at the two map-value dispatch sites, so stamping
-		// it here costs the ordinary struct-field and element paths nothing.
-		if b.containsUnmarshaler[idx] {
-			info.flags |= bindFlagContainsDeferred
-		}
-	}
 	b.types[idx] = info
 	b.typeMeta[idx] = meta
 	return idx, nil
 }
 
-// propagateArenaUse closes the transitive arena-use bits over aggregate edges.
+// propagateContainsUnmarshaler closes containsUnmarshaler over the type graph
+// and stamps the native flag that mirrors it. A recursive type reads its own
+// in-progress entry during collect, so the bit is final only after this pass.
+func (b *builder) propagateContainsUnmarshaler() {
+	for changed := true; changed; {
+		changed = false
+		for i := range b.types {
+			if b.containsUnmarshaler[i] {
+				continue
+			}
+			t := &b.types[i]
+			lo, hi := uint32(0), uint32(0)
+			switch t.Kind {
+			case KindPointer, KindSlice, KindStream, KindArray, KindMap:
+				b.containsUnmarshaler[i] = b.containsUnmarshaler[uint32(t.child)]
+			case KindStruct:
+				lo = uint32(t.child)
+				hi = lo + t.Struct().FieldCount
+			}
+			for f := lo; f < hi; f++ {
+				if b.containsUnmarshaler[uint32(b.fields[f].Type)] {
+					b.containsUnmarshaler[i] = true
+					break
+				}
+			}
+			changed = changed || b.containsUnmarshaler[i]
+		}
+	}
+	for i := range b.types {
+		switch b.types[i].Kind {
+		case KindStruct, KindArray, KindSlice, KindMap:
+			// An aggregate that reaches a deferred type has to be redirected to
+			// scannable storage when it lands in the noscan map staging buffer. All
+			// four are stamped, not just the two with inline storage: a slice header
+			// and an *hmap are written into the entry just as directly, and the drain
+			// dereferences the entry for any of them (mapValueNeedsIndirection).
+			//
+			// The flag is read only at the two map-value dispatch sites, so stamping
+			// it here costs the ordinary struct-field and element paths nothing.
+			if b.containsUnmarshaler[i] {
+				b.types[i].flags |= bindFlagContainsDeferred
+			}
+		}
+	}
+}
+
+// registerMapValueSlots gives every map whose values stage in typed storage
+// the slot class native and the Go engine carve them from.
+func (b *builder) registerMapValueSlots() {
+	for i := range b.mapSites {
+		if s := &b.mapSites[i]; b.mapValueNeedsIndirection(s.valIdx) {
+			s.valSlotClass = int32(b.registerSlotClass(s.val))
+		}
+	}
+}
+
+// propagateArenaUse closes the transitive arena-use bits over aggregate edges
+// and the cases of poly fields.
 // Recursive types observe their own in-progress entry during collect, so
 // propagation runs as a post-collect fixpoint while child and BindField.Type
 // are still indexes.
@@ -663,7 +693,11 @@ func (b *builder) propagateArenaUse() {
 			case KindStruct:
 				base := uint32(t.child)
 				for f := uint32(0); f < t.Struct().FieldCount; f++ {
-					children = append(children, uint32(b.fields[base+f].Type))
+					field := &b.fields[base+f]
+					children = append(children, uint32(field.Type))
+					for _, c := range b.polyCaseRefs(field) {
+						children = append(children, c.typeIdx)
+					}
 				}
 			}
 			for _, c := range children {
@@ -728,21 +762,24 @@ func (b *builder) reapplyFieldFlags() {
 func (b *builder) tapeBindMayAppendStrings() bool {
 	for i := range b.fields {
 		f := &b.fields[i]
-		if f.Flags&uint32(TagVDisc) != 0 {
-			return true
-		}
-		if f.Flags&uint32(TagQuoted) == 0 {
-			continue
-		}
-		typeIdx := uintptr(f.Type)
-		for b.types[typeIdx].Kind == KindPointer {
-			typeIdx = b.types[typeIdx].child
-		}
-		if b.types[typeIdx].Kind == KindString {
+		if f.Flags&uint32(TagVDisc) != 0 || b.quotedString(f) {
 			return true
 		}
 	}
 	return false
+}
+
+// quotedString reports a `,string` field whose value is a string, which binds
+// by decoding the body a second time.
+func (b *builder) quotedString(f *BindField) bool {
+	if f.Flags&uint32(TagQuoted) == 0 {
+		return false
+	}
+	typeIdx := uintptr(f.Type)
+	for b.types[typeIdx].Kind == KindPointer {
+		typeIdx = b.types[typeIdx].child
+	}
+	return b.types[typeIdx].Kind == KindString
 }
 
 // resolveChildPointers publishes direct ABI pointers into frozen backing arrays.
@@ -1180,7 +1217,7 @@ func (b *builder) attachMapDrainInfos() {
 			KVStride:      s.kvStride,
 			KeyKind:       mapKeyKind(s.key),
 			ValSize:       valMeta.Size,
-			ValIsDeferred: b.mapValueNeedsIndirection(s.valIdx),
+			ValIsDeferred: s.valSlotClass >= 0,
 			ValIndirect:   gort.MapValueIsIndirect(uintptr(valMeta.Size)),
 			ValSlotClass:  s.valSlotClass,
 			KeySize:       uint32(s.key.Size),
@@ -1199,6 +1236,10 @@ func (b *builder) attachMapDrainInfos() {
 // region corresponds to one level of the native bind frame stack.
 const maxMapChainDepth = 255
 
+// maxMapBufBytes keeps the sum of the buffer cursor and one region, which
+// native computes in 32 bits, from wrapping.
+const maxMapBufBytes = 1<<31 - 1
+
 // Map-region staging layout. These are the single Go definitions; bind_bridge.h
 // mirrors them as BIND_MAP_* and ndec aliases them as BindMap*, so every side
 // computes identical region boundaries.
@@ -1216,17 +1257,18 @@ const (
 // The capacity floor is the greatest total size of map regions simultaneously
 // live on one descent path. Each map type M contributes
 // RegionHeaderSize + RegionSlotsPerMap * stride(M) bytes per live region;
-// recursive paths are capped by maxMapChainDepth.
+// recursive paths are capped by maxMapChainDepth. Past maxMapBufBytes the floor
+// stops growing, and a document that nests deeper fails with an error.
 func (b *builder) sizeMapBuffer() uint32 {
 	if len(b.mapSites) == 0 {
 		return 0
 	}
 	adj := b.buildTypeAdjacency()
-	regionSizeOf := make(map[uint32]uint32, len(b.mapSites))
-	var maxRegionSize uint32
+	regionSizeOf := make(map[uint32]uint64, len(b.mapSites))
+	var maxRegionSize uint64
 	for i := range b.mapSites {
 		s := &b.mapSites[i]
-		rs := RegionHeaderSize + RegionSlotsPerMap*s.stride
+		rs := RegionHeaderSize + RegionSlotsPerMap*uint64(s.stride)
 		regionSizeOf[s.idx] = rs
 		if rs > maxRegionSize {
 			maxRegionSize = rs
@@ -1234,47 +1276,39 @@ func (b *builder) sizeMapBuffer() uint32 {
 	}
 
 	// The largest region bounds every level when a cycle reaches the depth cap.
-	byteCap := maxMapChainDepth * maxRegionSize
+	byteCap := min(maxMapChainDepth*maxRegionSize, maxMapBufBytes)
 
-	longestLabeled := func(weight func(uint32) uint32) uint32 {
-		memo := make(map[uint32]uint32, len(b.types))
+	longestLabeled := func(weight func(uint32) uint64) uint64 {
+		memo := make(map[uint32]uint64, len(b.types))
 		onStack := make(map[uint32]bool, len(b.types))
-		var dfs func(idx uint32) (uint32, bool) // (sum, capped)
-		dfs = func(idx uint32) (uint32, bool) {
+		var dfs func(idx uint32) uint64
+		dfs = func(idx uint32) uint64 {
 			if v, ok := memo[idx]; ok {
-				return v, false
+				return v
 			}
 			if onStack[idx] {
-				return byteCap, true
+				return byteCap
 			}
 			onStack[idx] = true
-			var best uint32
-			capped := false
+			var best uint64
 			for _, c := range adj[idx] {
-				d, dc := dfs(c)
-				capped = capped || dc
-				if d > best {
-					best = d
-				}
+				best = max(best, dfs(c))
 			}
 			onStack[idx] = false
-			res := min(weight(idx)+best, byteCap)
-			if !capped {
-				memo[idx] = res
-			}
-			return res, capped
+			// A type that reaches a cycle takes the cap from any starting point, so
+			// its result is final too. Without it, types that all reach each other
+			// would be walked once per path.
+			memo[idx] = min(weight(idx)+best, byteCap)
+			return memo[idx]
 		}
-		var maxAll uint32
+		var maxAll uint64
 		for i := range b.types {
-			d, _ := dfs(uint32(i))
-			if d > maxAll {
-				maxAll = d
-			}
+			maxAll = max(maxAll, dfs(uint32(i)))
 		}
 		return maxAll
 	}
 
-	maxBytes := longestLabeled(func(idx uint32) uint32 {
+	maxBytes := longestLabeled(func(idx uint32) uint64 {
 		if sz, ok := regionSizeOf[idx]; ok {
 			return sz
 		}
@@ -1283,7 +1317,7 @@ func (b *builder) sizeMapBuffer() uint32 {
 	if maxBytes == 0 {
 		maxBytes = RegionHeaderSize + RegionSlotsPerMap*MapValOff // at least one minimal region
 	}
-	return maxBytes
+	return uint32(maxBytes)
 }
 
 func (b *builder) buildTypeAdjacency() [][]uint32 {
@@ -1297,7 +1331,11 @@ func (b *builder) buildTypeAdjacency() [][]uint32 {
 			first := uint32(bt.child)
 			n := bt.Struct().FieldCount
 			for k := range n {
-				adj[i] = append(adj[i], uint32(b.fields[first+k].Type))
+				f := &b.fields[first+k]
+				adj[i] = append(adj[i], uint32(f.Type))
+				for _, c := range b.polyCaseRefs(f) {
+					adj[i] = append(adj[i], c.typeIdx)
+				}
 			}
 		case KindAny:
 			am := &b.anyMetas[bt.child]

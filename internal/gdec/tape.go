@@ -272,9 +272,14 @@ func (w *walker) run(n int) bool {
 				return false
 			}
 		case stScopeEnd:
-			if curCnt&(1<<31) != 0 {
+			// A closed root leaves nothing to continue: only the end of the
+			// index may follow, so depth never falls below -1.
+			switch {
+			case depth < 0:
+				st = stDocEnd
+			case curCnt&(1<<31) != 0:
 				st = stArrCont
-			} else {
+			default:
 				st = stObjCont
 			}
 		case stRootScalar:
@@ -283,7 +288,7 @@ func (w *walker) run(n int) bool {
 			}
 			st = stDocEnd
 		case stDocEnd:
-			return depth == -1 && (w.ip == n || w.ip == n+1)
+			return depth == -1 && w.ip == n
 		}
 	}
 }
@@ -346,6 +351,14 @@ func (w *walker) visitString(open int) bool {
 			if n > maxSpan {
 				return false
 			}
+			if hasControl(w.src[body:end]) {
+				// The raw word would publish the control byte unescaped.
+				copy(w.str[w.sp:], w.src[body:end])
+				w.str[w.sp+n] = '"'
+				w.put(tagString | uint64(w.sp) | uint64(n)<<32)
+				w.sp += n + 1
+				return true
+			}
 			w.put(tagStrRaw | uint64(body) | uint64(n)<<32)
 			return true
 		}
@@ -362,7 +375,7 @@ func (w *walker) visitString(open int) bool {
 		return false
 	}
 	tag := tagStrFree
-	if esc {
+	if esc || hasControl(w.str[w.sp:w.sp+n]) {
 		tag = tagString
 	}
 	w.put(tag | uint64(w.sp) | uint64(n)<<32)
@@ -442,6 +455,10 @@ func (w *walker) visitNumber(o int) bool {
 			return false
 		}
 		dv := realValue(w.src[o:p], i, exp, neg)
+		if math.IsInf(dv, 0) {
+			// JSON has no spelling for an infinity, so the text stays.
+			return w.storeText(tagNumRaw, o, p)
+		}
 		if !w.storeText(tagDouble, o, p) {
 			return false
 		}
@@ -467,6 +484,15 @@ func (w *walker) visitNumber(o int) bool {
 	}
 	if dirty {
 		return false
+	}
+	if neg && i == 0 {
+		// No integer holds the sign of -0, so it is a double. See
+		// dom_visit_number for how an integer destination tells it from 0.0.
+		if !w.storeText(tagDouble, o, p) {
+			return false
+		}
+		w.put(1 << 63)
+		return true
 	}
 	if i > math.MaxInt64 && !neg {
 		w.put(tagUint64)

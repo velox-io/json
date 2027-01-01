@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/velox-io/json/gort"
 	"github.com/velox-io/json/internal/gdec"
 	"github.com/velox-io/json/native/ndec"
 	"github.com/velox-io/json/vbind"
@@ -55,6 +56,38 @@ func (p *Parser) settleStaged(m *ndec.BindMachine) error {
 	return p.failed.err()
 }
 
+// runNative re-enters the native engine and roots the targets of the records
+// the run staged.
+//
+// The records sit in noscan memory, and native stores carry no write barrier,
+// so nothing keeps a target alive once the document drops the destination's
+// edge to it. Native cannot be preempted, so the GC phase holds for the whole
+// run, and the pin extends that over the rooting. A target reachable when the
+// run began is therefore still allocated here, and the barriered store marks
+// it for a cycle in progress. Later runs, yields, and hooks find it rooted.
+func (p *Parser) runNative(m *ndec.BindMachine) {
+	gort.ProcPin()
+	if p.feed != nil {
+		ndec.BindParseStreamRun(unsafe.Pointer(m))
+	} else {
+		ndec.BindParseRun(unsafe.Pointer(m))
+	}
+	if n := int(m.Alloc.DeferredDrainUsed / ndec.UnmarshalRecordSize); n > p.recordsRooted {
+		recs := unsafe.Slice((*ndec.UnmarshalRecord)(unsafe.Pointer(m.Alloc.DeferredDrain)), n)
+		for i := p.recordsRooted; i < n; i++ {
+			p.recordTargets[i] = unsafe.Pointer(recs[i].Target)
+		}
+		p.recordsRooted = n
+	}
+	gort.ProcUnpin()
+}
+
+// dropRecordTargets releases the roots of drained or abandoned records.
+func (p *Parser) dropRecordTargets() {
+	clear(p.recordTargets[:p.recordsRooted])
+	p.recordsRooted = 0
+}
+
 // drainDeferredRecords invokes deferred unmarshaling hooks over their captured
 // spans. It runs before map drain so hook writes reach intermediate slots before
 // those slots are copied into runtime maps. Source-backed spans slice the
@@ -95,6 +128,7 @@ func drainDeferredRecords(p *Parser, m *ndec.BindMachine) {
 		}
 	}
 	m.Alloc.DeferredDrainUsed = 0
+	p.dropRecordTargets()
 }
 
 // applyDeferred runs one deferred hook. data is the trimmed raw JSON span
@@ -104,6 +138,11 @@ func drainDeferredRecords(p *Parser, m *ndec.BindMachine) {
 // opt. docOff is the span's document offset, zero when it has none.
 func applyDeferred(p *Parser, kind vbind.Kind, typeIdx uint16, target unsafe.Pointer, data []byte,
 	borrowed bool, docOff int64) error {
+	// data slices the live input, and the walk may still have to scan the bytes
+	// behind it. A hook may append to its argument, so no spare capacity may
+	// reach one: native scans trust the structural index, and a quote
+	// overwritten after indexing would send them past the buffer.
+	data = data[:len(data):len(data)]
 	switch kind {
 	case vbind.KindUnmarshaler:
 		hooks := p.tt.UnmarshalHooks[typeIdx]
@@ -115,11 +154,10 @@ func applyDeferred(p *Parser, kind vbind.Kind, typeIdx uint16, target unsafe.Poi
 		// json.RawMessage is []byte. Appending into the destination in place
 		// keeps the slice header off the heap and reuses any capacity already
 		// there, which is also what RawMessage.UnmarshalJSON does. A borrowed
-		// span aliases the caller buffer, with cap clamped so appends stay off
-		// the caller's memory.
+		// span aliases the caller buffer.
 		dst := (*[]byte)(target)
 		if borrowed {
-			*dst = data[:len(data):len(data)]
+			*dst = data
 		} else {
 			*dst = append((*dst)[:0], data...)
 		}

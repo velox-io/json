@@ -53,7 +53,7 @@ NOINLINE static int ndec_valid_string(const uint8_t *body) {
   for (;;) {
     ndec_str_mask bs, qt;
     int hi;
-    ndec_str_chunk_scan_noload(si, &bs, &qt, &hi);
+    ndec_str_chunk_scan_noload(si, &bs, &qt, &hi, NULL);
     (void)hi;
     /* Quote strictly before the lowest backslash closes the string. */
     if (((bs - 1) & qt) != 0) return 0;
@@ -126,9 +126,14 @@ INLINE int ndec_valid_primitive(const uint8_t *buf, const uint32_t **idx_pp) {
 #define VAL_ADVANCE_CHAR() (buf[*idx_p++])
 
 /* One bit per open container: set for arrays, clear for objects. Each
- * push writes its own bit and each pop leaves every bit above the new
- * depth untouched, so after a pop bit[depth] names the parent and
- * bit[depth + 1] the just-closed root when depth falls to -1. */
+ * push writes its own bit, so after a pop bit[depth] names the parent.
+ *
+ * VAL_PUSH requires depth >= -1. It runs at depth -1 only for the root.
+ * Every other push comes from object_field or array_value, which are reached
+ * only with a container open (depth >= 0): the pushes themselves leave depth
+ * >= 0, and scope_end, the only target of a pop, continues a parent only when
+ * depth >= 0. The limit check bounds the other side, so the bit written is
+ * always in 0..JSON_DOM_MAX_DEPTH-1. */
 typedef struct NdecValidFrames {
   uint64_t is_array[JSON_DOM_MAX_DEPTH / 64];
 } NdecValidFrames;
@@ -262,11 +267,9 @@ array_continue: {
 }
 
 scope_end: {
-  /* Parent container at bit[depth]; at root close (depth == -1) the closed
-   * root itself sits at bit[0]. Either way the target continue phase reads
-   * the next index: the 0x20 sentinel ends the document, anything else but
-   * the phase's own operators is trailing content. */
-  uint32_t kidx = (depth >= 0) ? (uint32_t)depth : 0u;
+  /* A closed root has no parent to continue: only the sentinel may follow. */
+  if (UNLIKELY(depth < 0)) goto document_end;
+  uint32_t kidx = (uint32_t)depth;
   if ((fr->is_array[kidx >> 6] >> (kidx & 63)) & 1) goto array_continue;
   goto object_continue;
 }
@@ -275,15 +278,11 @@ root_scalar:
   if (ndec_valid_primitive(buf, &idx_p)) return -1;
 
 document_end:
-  /* depth == -1 iff the root was closed or a root scalar was consumed and
-   * nothing is left open; depth >= 0 means a container never closed and
-   * depth < -1 means unmatched closes ran past the root. */
+  /* depth >= 0 means a container never closed: its *_continue consumed the
+   * sentinel. Otherwise the root value is complete, and any index left before
+   * idx_end is trailing content. */
   if (depth != -1) return -1;
-  /* idx_p == idx_end arrives via the clean paths; idx_p == idx_end + 1 when
-   * a root container's close fell through to *_continue and consumed the
-   * sentinel. Both are valid ends; anything else is trailing content or an
-   * over-read. */
-  if (idx_p != idx_end && idx_p != idx_end + 1) return -1;
+  if (idx_p != idx_end) return -1;
   return 0;
 }
 

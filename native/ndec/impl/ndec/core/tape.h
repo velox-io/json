@@ -23,8 +23,9 @@
 #define TAPE_END_OBJECT   ((uint64_t)'}' << 56)
 #define TAPE_STRING       ((uint64_t)'"' << 56) /* payload: str_arena off(0..31) | len(32..55) */
 #define TAPE_STRING_RAW   ((uint64_t)'R' << 56) /* payload: src off(0..31) | len(32..55) */
-/* TAPE_STRING_FREE stores an escape-free body in str_arena. Requoting the body
- * reproduces its JSON spelling. */
+/* TAPE_STRING_RAW and TAPE_STRING_FREE mark a body that needs no escape:
+ * encoders write it between quotes as it is. A body with an escape or a raw
+ * control byte is a TAPE_STRING. */
 #define TAPE_STRING_FREE ((uint64_t)'S' << 56) /* payload: str_arena off(0..31) | len(32..55) */
 #define TAPE_INT64       ((uint64_t)'l' << 56)
 #define TAPE_UINT64      ((uint64_t)'u' << 56)
@@ -123,11 +124,21 @@ INLINE TapeView tape_view(const uint64_t *base, const uint64_t *limit, uint32_t 
  * delta is (index of src within its base) - (index of dst within its base): the
  * amount each paired index must shrink. Seam words are position-independent by
  * construction and pass through untouched, which is precisely why the seam
- * encoding holds relative distances rather than indices. */
+ * encoding holds relative distances rather than indices.
+ *
+ * The word after a number tag is the number itself. Any bit pattern may occur
+ * there, one that looks like a container tag included, so it is copied without
+ * a look at its high byte. */
 INLINE void tape_copy_subtree_rebase(const uint64_t *src, uint64_t *dst, uint32_t n_words, uint32_t delta) {
   for (uint32_t i = 0; i < n_words; i++) {
     uint64_t w  = src[i];
     uint8_t tag = (uint8_t)(w >> 56);
+    if ((tag == 'l' || tag == 'u' || tag == 'd') && i + 1 < n_words) {
+      dst[i] = w;
+      i++;
+      dst[i] = src[i];
+      continue;
+    }
     if (tag == (TAPE_START_OBJECT >> 56) || tag == (TAPE_START_ARRAY >> 56) || tag == (TAPE_END_OBJECT >> 56) ||
         tag == (TAPE_END_ARRAY >> 56)) {
       uint32_t idx = (uint32_t)(w & 0xFFFFFFFFu);
@@ -388,13 +399,16 @@ INLINE int dom_visit_string(tape_emit_ctx *d, uint8_t **str_pp, uint64_t **pp, c
      * strings cost zero str_arena bookkeeping. */
     uint32_t len;
     uint32_t prefix_bp;
-    int32_t scan = ndec_str_parse_zc_scan(open + 1, &len, &prefix_bp, 0);
+    int32_t scan = ndec_str_parse_zc_scan(open + 1, &len, &prefix_bp, 0, 1);
     if (UNLIKELY(scan < 0)) return -1;
     if (scan == 1) {
       uint64_t off = (uint64_t)((open + 1) - d->doc.src_buf);
       dom_tape_append_tag(pp, TAPE_STRING_RAW, off | ((uint64_t)len << 32));
       return 0;
     }
+    /* An alias would publish a control byte unescaped, so that body is copied.
+     * It takes the arena bytes COPY mode takes for it. */
+    if (UNLIKELY(scan == 4)) goto copy;
     uint8_t *base = *str_pp;
     /* One unsigned compare for the malformed escape (-1) and for a decoded body
      * past the 24-bit length field; see the COPY branch below. The scan exit
@@ -406,7 +420,8 @@ INLINE int dom_visit_string(tape_emit_ctx *d, uint8_t **str_pp, uint64_t **pp, c
     *str_pp = base + len + 1;
     return 0;
   }
-  default: {
+  default:
+  copy: {
     uint8_t *base = *str_pp;
     int esc       = 0;
     /* One unsigned compare decides both failures. The malformed-escape return is
@@ -603,6 +618,8 @@ array_continue: {
 }
 
 scope_end:
+  /* A closed root has no parent to continue: only the sentinel may follow. */
+  if (UNLIKELY(depth < 0)) goto document_end;
   if (cur_count & 0x80000000u) goto array_continue;
   goto object_continue;
 
@@ -610,17 +627,11 @@ root_scalar:
   if (dom_visit_primitive(buf, &idx_p, d, &str_p, &tape_p, mode)) return -1;
 
 document_end:
-  /* depth == -1 iff the root was closed (or a root scalar / empty container was emitted)
-   * and nothing is left open. depth >= 0 here means a container was never closed (the 0x20
-   * sentinel was reached while still nested); depth < -1 means unmatched closes ran past the
-   * root. The 0x20 sentinel alone cannot tell these apart from a real root close, so depth is
-   * the discriminator. */
+  /* depth >= 0 means a container never closed: its *_continue consumed the 0x20 sentinel.
+   * Otherwise the root value is complete, and any index left before idx_end is trailing
+   * content. */
   if (depth != -1) return -1;
-  /* idx_p == idx_end arrives via the clean paths (empty container, root scalar).
-   * idx_p == idx_end + 1 arrives when the root container closes and falls through to *_continue,
-   * where the 0x20 padding sentinel is consumed as the terminator. Both are valid ends; anything
-   * else is trailing structurals or an over-read. */
-  if (idx_p != idx_end && idx_p != idx_end + 1) return -1;
+  if (idx_p != idx_end) return -1;
   {
     d->doc.tape_len = (size_t)(tape_p - d->doc.tape);
     d->doc.str_used = (size_t)(str_p - d->doc.str_arena);

@@ -39,18 +39,25 @@ func (h *goHost) StashScopeBreak(sig *stream.BreakSignal) bool {
 }
 
 // goBind runs the engine over src at document offset base. alias is the
-// caller-owned buffer src was taken from, the zero-copy alias target.
-func (p *Parser) goBind(src, alias []byte, base uint64, tape bool, dst unsafe.Pointer) (settled bool, err error) {
+// caller-owned buffer src was taken from, the zero-copy alias target. ends
+// reports that the input ends with src.
+func (p *Parser) goBind(src, alias []byte, base uint64, ends, tape bool, dst unsafe.Pointer) (settled bool, err error) {
+	// The engine may replace the string arena, whose native view would then name
+	// freed memory. Only the vj_enginediff build runs both engines on a Parser.
+	(*ndec.BindMachine)(unsafe.Pointer(unsafe.SliceData(p.machine))).Alloc.StrArena = nil
 	in := gbind.Input{Src: src, Alias: alias, Base: base, Opt: p.optFlags, Tape: tape, State: &p.gstate, Alloc: p.alloc}
 	// The release cadence matches the native driver's: one release point per
 	// bind, charged with the document bytes it decoded.
 	p.alloc.NoteParsedBytes(len(src))
 	if !tape {
-		p.pathSrc, p.pathBase = src, base
-		defer func() { p.pathSrc = nil }()
+		p.pathSrc, p.pathBase, p.pathEnds = src, base, ends
 	}
+	// Deferred because a panic escaping a user hook must release too.
+	defer func() {
+		p.alloc.Release()
+		p.pathSrc = nil
+	}()
 	settled, err = gbind.Bind(p.goPlan(), (*goHost)(p), &in, dst)
-	p.alloc.Release()
 	if e, ok := err.(*gbind.Error); ok {
 		// The Go engine binds one complete value per call, so its source is
 		// always value-rooted and the mismatch identity can be rebuilt by
@@ -64,7 +71,7 @@ func (p *Parser) goBind(src, alias []byte, base uint64, tape bool, dst unsafe.Po
 
 // goUnmarshal binds one complete document.
 func (p *Parser) goUnmarshal(data []byte, dst unsafe.Pointer, alias []byte) error {
-	_, err := p.goBind(data, alias, 0, false, dst)
+	_, err := p.goBind(data, alias, 0, true, false, dst)
 	return err
 }
 
@@ -89,7 +96,7 @@ func (p *Parser) goUnmarshalValue(desc *valueabi.Descriptor, dst unsafe.Pointer)
 	if err != nil {
 		return err
 	}
-	_, err = p.goBind(text, nil, 0, true, dst)
+	_, err = p.goBind(text, nil, 0, true, true, dst)
 	return err
 }
 
@@ -126,7 +133,7 @@ func (d *Decoder) goDecode(p *Parser, ptr unsafe.Pointer) error {
 			return err
 		}
 	}
-	settled, err := p.goBind(f.win[start:end], nil, f.base+uint64(start), false, ptr)
+	settled, err := p.goBind(f.win[start:end], nil, f.base+uint64(start), f.sawEOF && end == f.n, false, ptr)
 	// The boundary cut drops the whitespace after the value, as the
 	// native relocation does.
 	next := end + feedSkipWS(f.win[end:f.n])

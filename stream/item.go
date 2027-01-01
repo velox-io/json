@@ -1,9 +1,9 @@
 package stream
 
 // Item represents one JSON value's parse scope within a stream. Each item
-// starts pending; the handler consumes it by calling exactly one of Decode or
+// starts pending; the handler consumes it by calling at most one of Decode or
 // Skip. After that call the item is terminated and cannot drive further
-// parsing.
+// parsing. An item still pending when the loop goes on is decoded and dropped.
 //
 // For leaf streams (no nested Stream field in the element type tree), the
 // element body is already bound when the item is yielded: Decode is a no-op
@@ -24,9 +24,9 @@ type Item[T any] struct {
 	// by Skip to flag fast-forward.
 	scope *scope[T]
 
-	// pending is true until Decode or Skip is called. A pending item at the
-	// next Iter step is an unhandled-item error: the parser cannot advance to
-	// the next batch without resolving the current one.
+	// pending is true until Decode or Skip is called. Iter decodes a non-leaf
+	// item that is still pending at its next step: the parser cannot advance
+	// without binding the current one.
 	pending bool
 }
 

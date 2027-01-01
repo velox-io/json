@@ -41,6 +41,33 @@ func (m *BindMachine) DropStructuralViews() {
 	c[1] = nil
 }
 
+// HasTapeCursor reports whether the cursor pair names tape words rather than
+// entries of structural, the index buffer JSON walks read. A walk that aborts
+// inside a merged-tape descent leaves it so.
+//
+// A structural cursor always lies below cap(structural). A scan emits at most
+// one index per source byte plus three sentinels, the driver reserves 64 slots
+// past the source length, and no token matches a sentinel, so a walk stops on
+// them. Replacing the buffer clears the pair first (DropStructuralViews).
+func (m *BindMachine) HasTapeCursor(structural []uint32) bool {
+	c := uintptr(m.CursorPair()[0])
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(structural)))
+	return c != 0 && c-base >= uintptr(cap(structural))*unsafe.Sizeof(uint32(0))
+}
+
+// DropTapeViews clears the tape walk base, and the cursor pair when it names
+// tape words. A structural cursor stays: the owner of structural roots it, and
+// a live stream window resumes from it. Drives call this before the release
+// that drops retired tape arenas.
+func (m *BindMachine) DropTapeViews(structural []uint32) {
+	m.Alloc.ValueTape = nil
+	if m.HasTapeCursor(structural) {
+		c := m.CursorPair()
+		c[0] = nil
+		c[1] = nil
+	}
+}
+
 // DropRawView clears the raw-scratch view before the caller replaces or frees
 // the raw backing.
 func (m *BindMachine) DropRawView() {

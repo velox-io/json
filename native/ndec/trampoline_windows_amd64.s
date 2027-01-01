@@ -19,10 +19,10 @@
 // The blob is mapped at runtime, not linked, so each trampoline loads its
 // entry point from a c* function-pointer var and calls through it.
 //
-// stackReserve commits Go stack headroom before the deeper bind entries: the
+// stackReserve commits Go stack headroom before the deeper entries: the
 // canonical linux chain plus the bridge frame (~48B of shadow space and
 // alignment slack). Windows also grows the goroutine stack guard
-// (stackSystem), so the budget carries margin over the non-windows $512.
+// (stackSystem), so the budget carries margin over the non-windows $384.
 
 TEXT ·stackReserve(SB), $512-0
     RET

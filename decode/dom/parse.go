@@ -8,10 +8,12 @@ package dom
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"unsafe"
 
 	"github.com/velox-io/json/decode"
+	"github.com/velox-io/json/internal/gdec"
 	"github.com/velox-io/json/internal/valueabi"
 	"github.com/velox-io/json/jerr"
 	nativendec "github.com/velox-io/json/native/ndec"
@@ -302,6 +304,13 @@ func (p *Parser) parseTapePadded(paddedSrc []byte, mode StrMode, strictScan bool
 	}
 
 	if c.Err != 0 {
+		mode := gdec.ScanLax
+		if strictScan {
+			mode = gdec.ScanStrict
+		}
+		if off, eof, _ := gdec.Locate(paddedSrc, mode); eof {
+			return value.Value{}, jerr.NewSyntaxErrorWrap("dom: unexpected end of input", off, io.ErrUnexpectedEOF)
+		}
 		return value.Value{}, jerr.NewSyntaxError("dom: invalid JSON", 0)
 	}
 

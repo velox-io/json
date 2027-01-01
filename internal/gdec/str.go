@@ -231,3 +231,20 @@ func DecodeString(src []byte, body int, dst []byte) (n int, esc, ok bool) {
 		esc = true
 	}
 }
+
+// hasControl reports a raw control byte in b. The lax scan lets them into a
+// string body, whose verbatim spelling JSON then forbids.
+func hasControl(b []byte) bool {
+	for ; len(b) >= 8; b = b[8:] {
+		w := binary.LittleEndian.Uint64(b)
+		if (w-lsb*0x20)&^w&msb != 0 {
+			return true
+		}
+	}
+	for _, c := range b {
+		if c < 0x20 {
+			return true
+		}
+	}
+	return false
+}

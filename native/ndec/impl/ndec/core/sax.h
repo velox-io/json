@@ -4,6 +4,7 @@
 #include <assert.h>
 
 #include "ndec/core/chunk.h"
+#include "ndec/core/delim.h"
 #include "ndec/core/utf8.h"
 
 #ifdef NDEC_REACTOR_HOOKS
@@ -160,25 +161,36 @@ INLINE uint32_t ndec_str4_xor(const uint8_t *src, const char *atom) {
   return sv ^ av;
 }
 
-/* A match requires the complete keyword so successful callers may advance to
- * the first byte after it. */
+/* A keyword's successor decides the match: a delimiter ends the token, any
+ * other byte makes it a longer, invalid one. A non-final buffer ending right
+ * after the keyword cannot decide yet. */
+INLINE NdecScanStatus ndec_match_end(const uint8_t *end, const uint8_t *buf_end, int is_final) {
+  if (UNLIKELY(end == buf_end)) return is_final ? NDEC_SCAN_OK : NDEC_SCAN_TRUNCATED;
+  return UNLIKELY(is_non_delim(*end)) ? NDEC_SCAN_INVALID : NDEC_SCAN_OK;
+}
+
+/* A match requires the complete keyword and its successor so successful
+ * callers may advance to the first byte after it. */
 INLINE NdecScanStatus ndec_match_null(const uint8_t *cur_pos, const uint8_t *buf_end, int is_final) {
   if (buf_end >= cur_pos + 4) {
-    return ndec_str4_xor(cur_pos, "null") == 0 ? NDEC_SCAN_OK : NDEC_SCAN_INVALID;
+    if (ndec_str4_xor(cur_pos, "null") != 0) return NDEC_SCAN_INVALID;
+    return ndec_match_end(cur_pos + 4, buf_end, is_final);
   }
   return is_final ? NDEC_SCAN_INVALID : NDEC_SCAN_TRUNCATED;
 }
 
 INLINE NdecScanStatus ndec_match_true(const uint8_t *cur_pos, const uint8_t *buf_end, int is_final) {
   if (buf_end >= cur_pos + 4) {
-    return ndec_str4_xor(cur_pos, "true") == 0 ? NDEC_SCAN_OK : NDEC_SCAN_INVALID;
+    if (ndec_str4_xor(cur_pos, "true") != 0) return NDEC_SCAN_INVALID;
+    return ndec_match_end(cur_pos + 4, buf_end, is_final);
   }
   return is_final ? NDEC_SCAN_INVALID : NDEC_SCAN_TRUNCATED;
 }
 
 INLINE NdecScanStatus ndec_match_false(const uint8_t *cur_pos, const uint8_t *buf_end, int is_final) {
   if (buf_end >= cur_pos + 5) {
-    return ndec_str4_xor(cur_pos + 1, "alse") == 0 ? NDEC_SCAN_OK : NDEC_SCAN_INVALID;
+    if (ndec_str4_xor(cur_pos + 1, "alse") != 0) return NDEC_SCAN_INVALID;
+    return ndec_match_end(cur_pos + 5, buf_end, is_final);
   }
   return is_final ? NDEC_SCAN_INVALID : NDEC_SCAN_TRUNCATED;
 }
@@ -357,9 +369,11 @@ NDEC_FN_DECL void NDEC_FN_NAME(NdecSaxContext *ctx) {
     cur_pos += (advance_by);                                                                                      \
   } while (0)
 
-#define PARSE_STRING_SPAN(out_end, out_has_escape, resume_phase, rollback_pos)                                    \
+/* open_pos is the opening quote and lies in the current chunk. rollback_pos may
+ * lie in an earlier one: a key after a comma rolls back to the comma. */
+#define PARSE_STRING_SPAN(out_end, out_has_escape, resume_phase, open_pos, rollback_pos)                          \
   do {                                                                                                            \
-    uint32_t _open_off = (uint32_t)((rollback_pos) - chunk_ptr);                                                  \
+    uint32_t _open_off = (uint32_t)((open_pos) - chunk_ptr);                                                      \
     NdecSpanResult _sr = ndec_string_span(bits, buf_end, chunk_ptr, &scan_state, &utf8, is_final, _open_off);     \
     bits               = _sr.bits;                                                                                \
     chunk_ptr          = _sr.chunk_ptr;                                                                           \
@@ -591,7 +605,7 @@ ndec_object_field_or_end: {
     const uint8_t *key_start = cur_pos + 1;
     const uint8_t *end;
     uint8_t _has_esc;
-    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_OBJECT_FIELD_OR_END, quote_pos);
+    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_OBJECT_FIELD_OR_END, quote_pos, quote_pos);
     int32_t colon;
     NEXT_STRUCTURAL(colon);
     if (UNLIKELY(colon != ':')) {
@@ -637,7 +651,7 @@ ndec_object_field_value: {
     const uint8_t *str_start   = cur_pos + 1;
     const uint8_t *end;
     uint8_t _has_esc;
-    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_OBJECT_FIELD_VALUE, value_begin);
+    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_OBJECT_FIELD_VALUE, value_begin, value_begin);
     NdecStrInfo str   = {{str_start, (uint32_t)(end - str_start)}, _has_esc};
     cur_pos           = end + 1;
     int32_t directive = NDEC_R_OBJ_SCALAR_STRING(ud, str);
@@ -761,10 +775,11 @@ ndec_object_continue_or_end: {
         GOTO_ERROR(NDEC_ERR_SYNTAX, CUR_OFFSET());
       }
       /* Inline key parse (NEXT_STRUCTURAL already consumed the '"'). */
+      const uint8_t *quote_pos = cur_pos;
       const uint8_t *key_start = cur_pos + 1;
       const uint8_t *end;
       uint8_t _has_esc;
-      PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_OBJECT_CONTINUE_OR_END, comma_pos);
+      PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_OBJECT_CONTINUE_OR_END, quote_pos, comma_pos);
       int32_t colon;
       NEXT_STRUCTURAL(colon);
       if (UNLIKELY(colon != ':')) {
@@ -817,7 +832,7 @@ ndec_array_elem_or_end: {
     const uint8_t *str_start   = cur_pos + 1;
     const uint8_t *end;
     uint8_t _has_esc;
-    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_ARRAY_ELEM_OR_END, value_begin);
+    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_ARRAY_ELEM_OR_END, value_begin, value_begin);
     NdecStrInfo str   = {{str_start, (uint32_t)(end - str_start)}, _has_esc};
     cur_pos           = end + 1;
     int32_t directive = NDEC_R_ARR_SCALAR_STRING(ud, str);
@@ -923,7 +938,7 @@ ndec_array_elem_value: {
     const uint8_t *str_start   = cur_pos + 1;
     const uint8_t *end;
     uint8_t _has_esc;
-    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_ARRAY_ELEM_VALUE, value_begin);
+    PARSE_STRING_SPAN(end, _has_esc, NDEC_PHASE_ARRAY_ELEM_VALUE, value_begin, value_begin);
     NdecStrInfo str   = {{str_start, (uint32_t)(end - str_start)}, _has_esc};
     cur_pos           = end + 1;
     int32_t directive = NDEC_R_ARR_SCALAR_STRING(ud, str);
@@ -999,7 +1014,6 @@ ndec_array_elem_value: {
     if (UNLIKELY(directive < 0)) {
       YIELD_OR_ERROR(directive, NDEC_PHASE_ARRAY_CONTINUE_OR_END);
     }
-    cur_pos += 5;
     goto ndec_array_continue_or_end;
   }
   if (UNLIKELY(ch == NDEC_EOF)) {

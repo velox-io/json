@@ -220,6 +220,12 @@ func (s *scope[T]) Iter() iter.Seq[*Item[T]] {
 					_ = s.driver.DrainRemaining()
 					return
 				}
+				// Only Decode moves native past a non-leaf element, so one the
+				// handler ignored would come back forever. Its errors are
+				// sticky, and nextBatch sees a pending break.
+				if it.pending && s.elemHasStream {
+					_ = it.Decode()
+				}
 			}
 			if s.skipRemaining {
 				_ = s.driver.DrainRemaining()

@@ -317,7 +317,7 @@ type streamActivator interface {
 // serveStreamSliceGrow). It activates OnRead with the initial batch view;
 // the handler iterates via Scope.Iter / Item.Decode, which drive driveBind
 // to bind bodies.
-func (p *Parser) serveStreamBatch(m *ndec.BindMachine) error {
+func (p *Parser) serveStreamBatch(m *ndec.BindMachine) (err error) {
 	typeIdx := m.Yield.Arg0
 	tree := p.alloc.Tree
 
@@ -345,7 +345,12 @@ func (p *Parser) serveStreamBatch(m *ndec.BindMachine) error {
 
 	// Publish the final generation and reinstate the parent views; LIFO puts
 	// this between the exit settle and the scope pop.
-	defer driver.restoreViews()
+	defer func() {
+		driver.restoreViews()
+		if err == nil {
+			err = driver.views.reserveParent(p, m)
+		}
+	}()
 
 	// Settle on the way out as well as per batch. Per-batch settling bounds one
 	// scope's cost; this bounds a sequence of them. A document holding many

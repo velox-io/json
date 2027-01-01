@@ -10,8 +10,15 @@ import (
 // bad is the sentinel index returned by the scanner on a syntax error.
 const bad = -1
 
+// maxDepth is the container nesting limit of the scanner, the one
+// encoding/json applies. The scanner recurses once per level and its input is
+// untrusted, so without a limit deep nesting overflows the goroutine stack,
+// which no caller can recover from.
+const maxDepth = 10000
+
 // Raw is the byte-backed view of a parsed JSON value: it carries the raw JSON
-// bytes and accessors walk them on demand via the Go scanner.
+// bytes and accessors walk them on demand via the Go scanner. A value that
+// nests containers more than 10000 deep is invalid, as in encoding/json.
 type Raw []byte
 
 // Bytes returns the underlying raw JSON bytes without copying.
@@ -53,7 +60,7 @@ func (r Raw) Type() Kind {
 func (r Raw) Valid() bool {
 	b := r
 	i := skipWS(b, 0)
-	end := scanValue(b, i)
+	end := scanValue(b, i, 0)
 	if end == bad {
 		return false
 	}
@@ -181,7 +188,7 @@ func (r Raw) field(k string) Raw {
 				return nil
 			}
 			i = skipWS(b, i+1)
-			valEnd := scanValue(b, i)
+			valEnd := scanValue(b, i, 1)
 			if valEnd == bad {
 				return nil
 			}
@@ -193,7 +200,7 @@ func (r Raw) field(k string) Raw {
 			return nil
 		}
 		i = skipWS(b, i+1)
-		valEnd := scanValue(b, i)
+		valEnd := scanValue(b, i, 1)
 		if valEnd == bad {
 			return nil
 		}
@@ -294,7 +301,7 @@ func (r Raw) ForEachKey(fn func(key string, val Raw) bool) {
 			return
 		}
 		i = skipWS(b, i+1)
-		valEnd := scanValue(b, i)
+		valEnd := scanValue(b, i, 1)
 		if valEnd == bad {
 			return
 		}
@@ -331,7 +338,7 @@ func (r Raw) ForEachElem(fn func(i int, val Raw) bool) {
 	}
 	for idx := 0; ; idx++ {
 		i = skipWS(b, i)
-		end := scanValue(b, i)
+		end := scanValue(b, i, 1)
 		if end == bad {
 			return
 		}
@@ -420,16 +427,17 @@ func skipWSTrim(b []byte) []byte {
 // scanValue validates the single JSON value starting at b[i] and returns the
 // index just past it. It returns bad on any syntax error.
 //
-// i must already point at a non whitespace byte.
-func scanValue(b []byte, i int) int {
+// i must already point at a non whitespace byte. depth is the number of
+// containers open around it: 0 for a root, 1 for a member or element of one.
+func scanValue(b []byte, i, depth int) int {
 	if i >= len(b) {
 		return bad
 	}
 	switch b[i] {
 	case '{':
-		return scanObject(b, i)
+		return scanObject(b, i, depth+1)
 	case '[':
-		return scanArray(b, i)
+		return scanArray(b, i, depth+1)
 	case '"':
 		return scanString(b, i)
 	case 't':
@@ -453,7 +461,11 @@ func scanLit(b []byte, i int, lit string) int {
 }
 
 // scanObject scans from the opening brace to just past the matching close.
-func scanObject(b []byte, i int) int {
+// depth counts the containers open inside it, itself included.
+func scanObject(b []byte, i, depth int) int {
+	if depth > maxDepth {
+		return bad
+	}
 	i++ // consume '{'
 	i = skipWS(b, i)
 	if i < len(b) && b[i] == '}' {
@@ -472,7 +484,7 @@ func scanObject(b []byte, i int) int {
 			return bad
 		}
 		i = skipWS(b, i+1)
-		if i = scanValue(b, i); i == bad {
+		if i = scanValue(b, i, depth); i == bad {
 			return bad
 		}
 		i = skipWS(b, i)
@@ -491,7 +503,11 @@ func scanObject(b []byte, i int) int {
 }
 
 // scanArray scans from the opening bracket to just past the matching close.
-func scanArray(b []byte, i int) int {
+// depth counts the containers open inside it, itself included.
+func scanArray(b []byte, i, depth int) int {
+	if depth > maxDepth {
+		return bad
+	}
 	i++ // consume '['
 	i = skipWS(b, i)
 	if i < len(b) && b[i] == ']' {
@@ -499,7 +515,7 @@ func scanArray(b []byte, i int) int {
 	}
 	for {
 		i = skipWS(b, i)
-		if i = scanValue(b, i); i == bad {
+		if i = scanValue(b, i, depth); i == bad {
 			return bad
 		}
 		i = skipWS(b, i)

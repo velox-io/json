@@ -22,6 +22,9 @@
 #define SRC_PREV_POS() (cursor.idx[-1])
 #define SRC_EOF()      (cursor.idx >= m->cursor_end.idx)
 
+/* Whether a consumed position was a sentinel, which all hold the source length. */
+#define SRC_AT_END(pos) ((uint64_t)(pos) >= m->b.ctx.src_len)
+
 #define SRC_ADVANCE() (cursor.idx++)
 #define SRC_ADVANCE_PTR()                                                                                         \
   ({                                                                                                              \
@@ -41,7 +44,7 @@
   do {                                                                                                            \
     if (UNLIKELY(src[*cursor.idx] != (c))) {                                                                      \
       if (SRC_EOF()) BIND_YIELD_ERR(m, BIND_ERR_EOF, SRC_POS());                                                  \
-      BIND_YIELD_ERR(m, BIND_ERR_SYNTAX, SRC_POS());                                                              \
+      BIND_YIELD_ERR_OFF_VALUE(m, SRC_POS());                                                                     \
     }                                                                                                             \
     cursor.idx++;                                                                                                 \
   } while (0)

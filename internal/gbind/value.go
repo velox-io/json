@@ -243,6 +243,7 @@ func (c *binder) bindSlow(dst unsafe.Pointer, ti, ctr uint32, site siteKind, quo
 		if err := c.atom(); err != nil {
 			return err
 		}
+		c.flushOverwritten(dst, ti)
 		// A reused slice backing or fixed array otherwise keeps the
 		// previous element's reference.
 		c.nullZero(dst, ti)
@@ -542,6 +543,7 @@ func (c *binder) resolveHops(host unsafe.Pointer, hostTi uint32, f *vbind.BindFi
 // capacity equal to its length, and `[]` keeps the destination's capacity. A
 // fixed array binds in place and skips elements past its length.
 func (c *binder) bindArray(s text, p int, dst unsafe.Pointer, ti uint32) (int, error) {
+	c.flushOverwritten(dst, ti)
 	if s.peek(p) == ']' {
 		// Native pushes an empty array's frame too.
 		c.descents++

@@ -74,7 +74,7 @@ NOINLINE int bind_visit_str_zc_decode(uint8_t **str_pp, const uint8_t *open_quot
  * the copying parse. */
 INLINE int bind_visit_str_zc(uint8_t **str_pp, const uint8_t *open_quote, uint8_t *dst, size_t alias_delta) {
   uint32_t len, bp;
-  int32_t st = ndec_str_parse_zc_scan(open_quote + 1, &len, &bp, 0);
+  int32_t st = ndec_str_parse_zc_scan(open_quote + 1, &len, &bp, 0, 0);
   if (LIKELY(st == 1)) {
     bind_write_str_header(dst, open_quote + 1 - alias_delta, len);
     return 0;

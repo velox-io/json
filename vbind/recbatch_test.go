@@ -109,9 +109,6 @@ func TestRecBatchRefillReplacesBase(t *testing.T) {
 	if mat.Rows[2].FreeCount != slots {
 		t.Errorf("FreeCount after refill = %d, want %d", mat.Rows[2].FreeCount, slots)
 	}
-	if mat.Rows[2].Bitmap != recBatchRowSlotMask(2) {
-		t.Errorf("Bitmap after refill = %#x, want %#x (all free)", mat.Rows[2].Bitmap, recBatchRowSlotMask(2))
-	}
 }
 
 func TestServeRecBatchRefillInitAndGrow(t *testing.T) {
@@ -232,140 +229,58 @@ func TestRecBatchRefillStagesReplacedBase(t *testing.T) {
 	}
 }
 
-func TestRecBatchMatrixFree(t *testing.T) {
-	sc := newRecBatchSlotForTest(gort.TypePtr(reflect.TypeFor[int]()), unsafe.Sizeof(int(0)))
-	mat := sc.RecBatch().matrix()
-
-	sc.RecBatch().refillRow(nil, 2)
-	bk0, _ := sc.RecBatch().take(2)
-	bk1, _ := sc.RecBatch().take(2)
-
-	// Nonzero payloads stand in for stale pointers that free must clear before reuse.
-	(*[4]int)(bk0)[0] = 0xdeadbeef
-	(*[4]int)(bk1)[0] = 0xcafebabe
-
-	freeBefore := mat.Rows[2].FreeCount
-	baseBefore := mat.Rows[2].Base
-
-	sc.RecBatch().free(bk0, 4)
-
-	if mat.Rows[2].FreeCount != freeBefore+1 {
-		t.Errorf("FreeCount after free = %d, want %d", mat.Rows[2].FreeCount, freeBefore+1)
-	}
-	if mat.Rows[2].Base != baseBefore {
-		t.Errorf("Base changed after free: %p -> %p", baseBefore, mat.Rows[2].Base)
-	}
-	foundFreed := false
-	slots := recBatchRowSlots(2)
-	for i := range slots {
-		if sc.RecBatch().slotAddr(2, i) == bk0 {
-			foundFreed = true
-			if mat.Rows[2].Bitmap&(1<<i) == 0 {
-				t.Errorf("freed slot %d still marked used", i)
+// Native grows a slice inline, without write barriers, when the bitmap of the
+// row it grows into shows a free slot. Only row 0, where slices open, may show
+// one.
+func TestRecBatchHidesGrowthRowsFromNative(t *testing.T) {
+	a := NewAllocator(makeTreeForRecBatchGrow(t))
+	r := a.Slots[0].RecBatch()
+	for ri := range uint32(recBatchRows) {
+		for range recBatchRowSlots(ri) + 1 { // one past the row forces a second refill
+			var hdr gort.SliceHeader
+			if err := r.ServeRefill(a, ri, &hdr); err != nil {
+				t.Fatal(err)
+			}
+			if bm := r.matrix().Rows[ri].Bitmap; ri > 0 && bm != 0 {
+				t.Fatalf("row %d shows native free slots %#x", ri, bm)
 			}
 		}
-	}
-	if !foundFreed {
-		t.Fatal("freed backing is not a row-2 slot address")
-	}
-	if (*[4]int)(bk0)[0] != 0 {
-		t.Errorf("freed backing not zeroed: [0]=%#x", (*[4]int)(bk0)[0])
-	}
-
-	foundUsed := false
-	for i := range slots {
-		if sc.RecBatch().slotAddr(2, i) == bk1 {
-			foundUsed = true
-			if mat.Rows[2].Bitmap&(1<<i) != 0 {
-				t.Errorf("untouched slot %d marked free (should stay used)", i)
-			}
-			if (*[4]int)(bk1)[0] != 0xcafebabe {
-				t.Errorf("untouched backing modified: [0]=%#x", (*[4]int)(bk1)[0])
-			}
-		}
-	}
-	if !foundUsed {
-		t.Fatal("untouched backing is not a row-2 slot address")
-	}
-
-	sc.RecBatch().free(bk1, 0)
-	sc.RecBatch().free(bk1, 512)
-	if (*[4]int)(bk1)[0] != 0xcafebabe {
-		t.Errorf("bk1 modified by out-of-range free: [0]=%#x", (*[4]int)(bk1)[0])
-	}
-	if mat.Rows[2].FreeCount != freeBefore+1 {
-		t.Errorf("FreeCount changed by out-of-range free: %d, want %d", mat.Rows[2].FreeCount, freeBefore+1)
-	}
-
-	standalone := gort.UnsafeNewArray(sc.RType, 4)
-	sc.RecBatch().free(standalone, 4)
-	if mat.Rows[2].FreeCount != freeBefore+1 {
-		t.Errorf("FreeCount changed by not-in-matrix free: %d, want %d", mat.Rows[2].FreeCount, freeBefore+1)
 	}
 }
 
-func TestServeRecBatchBypassRetainsAndFreesMatrix(t *testing.T) {
-	tt := &TypeTree{
-		Slots: []SlotTemplate{{
-			ElemSize: uint32(unsafe.Sizeof(int(0))),
-			RType:    gort.TypePtr(reflect.TypeFor[int]()),
-			Mode:     slotRecBatch,
-			Group:    1,
-		}},
-		GroupCount: 1,
-	}
-	a := NewAllocator(tt)
+// An outgrown backing may belong to an earlier result, so growth neither
+// clears it nor hands it out again.
+func TestRecBatchGrowthLeavesOldBackingAlone(t *testing.T) {
+	a := NewAllocator(makeTreeForRecBatchGrow(t))
 	sc := &a.Slots[0]
-	mat := sc.RecBatch().matrix()
-
-	sc.RecBatch().refillRow(nil, 7)
-	matrixBk, ok := sc.RecBatch().take(7)
-	if !ok {
-		t.Fatal("take(7) empty after refill")
-	}
-	// Nonzero payloads stand in for stale pointers that must be cleared before reuse.
-	(*[128]int)(matrixBk)[0] = 0xdeadbeef
-	(*[128]int)(matrixBk)[10] = 0xcafebabe
-
-	// Reproduce the native slice header at the yield boundary.
 	var hdr gort.SliceHeader
-	hdr.Data = matrixBk
-	hdr.Cap = 128
-	hdr.Len = 5
-
-	retainedBefore := len(a.retained)
-	freeBefore := mat.Rows[7].FreeCount
-
-	// Native execution yields before freeing the old matrix slot. Go must root
-	// the new typed backing through drain and clear stale pointers before reuse.
-	if err := sc.RecBatch().ServeBypass(a, 256, &hdr); err != nil {
-		t.Fatalf("ServeBypass: %v", err)
-	}
-
-	if got := len(a.retained) - retainedBefore; got != 1 {
-		t.Fatalf("retained grew by %d, want 1 (new bypass backing pinned)", got)
-	}
-	if a.retained[len(a.retained)-1] != hdr.Data {
-		t.Errorf("retained backing %p != hdr.Data %p", a.retained[len(a.retained)-1], hdr.Data)
-	}
-	if hdr.Cap != 256 {
-		t.Errorf("hdr.Cap = %d, want 256", hdr.Cap)
-	}
-
-	if mat.Rows[7].FreeCount != freeBefore+1 {
-		t.Errorf("row 7 FreeCount = %d, want %d (old backing returned to matrix)",
-			mat.Rows[7].FreeCount, freeBefore+1)
-	}
-	if (*[128]int)(matrixBk)[0] != 0 || (*[128]int)(matrixBk)[10] != 0 {
-		t.Errorf("old matrix backing not zeroed: [0]=%#x [10]=%#x",
-			(*[128]int)(matrixBk)[0], (*[128]int)(matrixBk)[10])
-	}
-	bk2, ok := sc.RecBatch().take(7)
-	if !ok {
-		t.Fatal("take(7) empty after free (should have the returned backing)")
-	}
-	if bk2 != matrixBk {
-		t.Errorf("take after free returned %p, want recycled %p", bk2, matrixBk)
+	a.OpenSlice(sc, &hdr)
+	for hdr.Cap <= RecBatchMaxCap { // the last growth leaves the matrix
+		old := unsafe.Slice((*elemKind)(hdr.Data), hdr.Cap)
+		for i := range old {
+			old[i] = elemKind{A: 11, B: 22}
+		}
+		hdr.Len = hdr.Cap
+		a.GrowSlice(sc, &hdr)
+		for i, e := range unsafe.Slice((*elemKind)(hdr.Data), hdr.Len) {
+			if e != (elemKind{A: 11, B: 22}) {
+				t.Fatalf("cap %d: element %d not moved: %+v", hdr.Cap, i, e)
+			}
+		}
+		for range 2 * recBatchRowSlots(0) {
+			next := gort.SliceHeader{}
+			if err := sc.RecBatch().ServeRefill(a, recBatchRowIdx(uint32(len(old))), &next); err != nil {
+				t.Fatal(err)
+			}
+			if next.Data == unsafe.Pointer(&old[0]) {
+				t.Fatalf("cap %d: outgrown backing handed out again", len(old))
+			}
+		}
+		for i, e := range old {
+			if e != (elemKind{A: 11, B: 22}) {
+				t.Fatalf("cap %d: old element %d changed: %+v", len(old), i, e)
+			}
+		}
 	}
 }
 

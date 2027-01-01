@@ -2,8 +2,16 @@
 // cross-parse backing chain between sibling allocations. Each
 // RecBatchRow owns its backing, free bitmap, and free count. SlotClass selects
 // the matrix through Block and carries element size, mode, flags, and detach
-// group. Native takes free slots; Go refills and clears returned slots. Periodic
-// group detachment bounds retained generations.
+// group. Periodic group detachment bounds retained generations.
+//
+// Native opens a slice on a row 0 slot itself. Every growth is Go's: it moves
+// elements that may hold the caller's pointers, which takes write barriers.
+// Native code carries an inline growth that has none, and enters it only when
+// the bitmap of the row it grows into shows a free slot. refillRow keeps those
+// bitmaps empty, so native asks Go instead.
+//
+// A slot is never recycled. A result of an earlier parse may still use the
+// backing a slice outgrows.
 
 package vbind
 
@@ -53,13 +61,13 @@ func recBatchRowCap(rowIdx uint32) uint32 {
 // matrix as one generation instead of sweeping individual rows.
 type RecBatchRow struct {
 	Base      unsafe.Pointer // off 0  contiguous slots*cap element array; nil until refill
-	Bitmap    uint64         // off 8  inline; bit i: 1=free, 0=used
-	FreeCount uint32         // off 16 slots with bitmap bit=1
+	Bitmap    uint64         // off 8  bit i: 1=free, 0=used; row 0 only, else 0
+	FreeCount uint32         // off 16 slots not taken yet
 	_         uint32         // off 20 pad to 24
 }
 
-// RecBatchMatrix groups the rows selected by SlotClass.Block. Native mutates row
-// availability while Go owns backing replacement and pointer clearing.
+// RecBatchMatrix groups the rows selected by SlotClass.Block. Native takes row 0
+// slots; Go owns the other rows and every backing replacement.
 type RecBatchMatrix struct {
 	Rows [recBatchRows]RecBatchRow // 192B
 }
@@ -128,8 +136,10 @@ func (r *RecBatchSlotClass) refillRow(a *Allocator, rowIdx uint32) {
 	if a != nil {
 		a.retained = append(a.retained, row.Base)
 	}
-	row.Bitmap = recBatchRowSlotMask(rowIdx)
 	row.FreeCount = slots
+	if rowIdx == 0 {
+		row.Bitmap = recBatchRowSlotMask(0)
+	}
 }
 
 func (r *RecBatchSlotClass) slotAddr(rowIdx, i uint32) unsafe.Pointer {
@@ -140,85 +150,38 @@ func (r *RecBatchSlotClass) slotAddr(rowIdx, i uint32) unsafe.Pointer {
 
 func (r *RecBatchSlotClass) take(rowIdx uint32) (unsafe.Pointer, bool) {
 	row := &r.matrix().Rows[rowIdx]
-	if row.Bitmap == 0 {
+	if row.FreeCount == 0 {
 		return nil, false
 	}
-	i := uint32(bits.TrailingZeros64(row.Bitmap))
+	// Slots go out in order, natively from row 0 too.
+	i := recBatchRowSlots(rowIdx) - row.FreeCount
 	row.Bitmap &^= 1 << i
 	row.FreeCount--
 	return r.slotAddr(rowIdx, i), true
 }
 
-// free clears every pointer before returning an aligned slot from the current
-// row to its bitmap. cap must be a power of two in [1, RecBatchMaxCap].
-func (r *RecBatchSlotClass) free(ptr unsafe.Pointer, cap uint32) {
-	if cap < 1 || cap > RecBatchMaxCap {
-		return
-	}
-	rowIdx := recBatchRowIdx(cap)
-	row := &r.matrix().Rows[rowIdx]
-	slotBytes := uintptr(cap) * uintptr(r.ElemSize)
-	totalBytes := uintptr(recBatchRowSlots(rowIdx)) * slotBytes
-	offset := uintptr(ptr) - uintptr(row.Base)
-	if row.Base == nil || offset >= totalBytes || offset%slotBytes != 0 {
-		return
-	}
-	i := uint32(offset / slotBytes)
-	row.Bitmap |= 1 << i
-	row.FreeCount++
-	(*SlotClass)(unsafe.Pointer(r)).ClearBacking(ptr, slotBytes)
-}
-
-// ServeRefill replaces an empty row and moves hdr into one fresh slot. refillRow
-// stages the displaced row for reachability and the fresh row for publication.
+// ServeRefill moves hdr into a slot of row rowIdx, replacing the row when it is
+// exhausted. A nil hdr.Data opens an empty slice.
 func (r *RecBatchSlotClass) ServeRefill(a *Allocator, rowIdx uint32, hdr *gort.SliceHeader) error {
-	a.statsRecBatchRefill((*SlotClass)(unsafe.Pointer(r)))
-	r.refillRow(a, rowIdx)
 	bk, ok := r.take(rowIdx)
 	if !ok {
-		return errors.New("vbind: RecBatch refill left row empty")
+		a.statsRecBatchRefill((*SlotClass)(unsafe.Pointer(r)))
+		r.refillRow(a, rowIdx)
+		if bk, ok = r.take(rowIdx); !ok {
+			return errors.New("vbind: RecBatch refill left row empty")
+		}
 	}
-	cap := recBatchRowCap(rowIdx)
-	if hdr.Data == nil {
-		hdr.Data = bk
-		hdr.Cap = int(cap)
-		hdr.Len = 0
-		return nil
-	}
-	if hdr.Len > 0 {
-		gort.Memmove(bk, hdr.Data, uintptr(hdr.Len)*uintptr(r.ElemSize))
-	}
-	hdr.Data = bk
-	hdr.Cap = int(cap)
+	(*SlotClass)(unsafe.Pointer(r)).moveSlice(hdr, bk, int(recBatchRowCap(rowIdx)))
 	return nil
 }
 
-// ServeBypass grows beyond the matrix into a standalone typed backing. The new
-// backing is staged for publication. A displaced matrix row remains rooted by
-// its matrix, while a displaced standalone backing remains in retained from its
-// own installation until Release.
+// ServeBypass grows beyond the matrix into a standalone typed backing, staged
+// for publication. The displaced backing stays rooted by its matrix or by its
+// own retained entry until Release.
 func (r *RecBatchSlotClass) ServeBypass(a *Allocator, nextCap uint32, hdr *gort.SliceHeader) error {
 	a.statsRecBatchBypass((*SlotClass)(unsafe.Pointer(r)))
 	bk := gort.UnsafeNewArray(r.RType, int(nextCap))
 	a.retained = append(a.retained, bk)
-	if hdr.Data == nil {
-		hdr.Data = bk
-		hdr.Cap = int(nextCap)
-		hdr.Len = 0
-		return nil
-	}
-	oldData := hdr.Data
-	oldCap := uint32(hdr.Cap)
-	if hdr.Len > 0 {
-		gort.Memmove(bk, hdr.Data, uintptr(hdr.Len)*uintptr(r.ElemSize))
-	}
-	hdr.Data = bk
-	hdr.Cap = int(nextCap)
-	// Native execution yields before freeing the old matrix slot and resumes
-	// after the grow branch. Go must clear its pointers before returning it to
-	// the reusable row. An old standalone backing becomes unreachable instead.
-	if oldCap >= 1 && oldCap <= RecBatchMaxCap {
-		r.free(oldData, oldCap)
-	}
+	(*SlotClass)(unsafe.Pointer(r)).moveSlice(hdr, bk, int(nextCap))
 	return nil
 }

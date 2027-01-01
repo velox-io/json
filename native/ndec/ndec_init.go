@@ -19,8 +19,8 @@ import (
 // System V, while AAPCS64 and Apple arm64 pass integer arguments identically
 // so the arm64 trampoline serves every OS without a bridge.
 
-// stackReserve grows the Go stack before entering the deepest native bind
-// chain. The body lives in trampoline_{amd64,arm64}.s (plus
+// stackReserve grows the Go stack before entering the deepest native
+// chains. The body lives in trampoline_{amd64,arm64}.s (plus
 // trampoline_windows_amd64.s on windows/amd64).
 func stackReserve()
 
